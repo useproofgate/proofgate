@@ -1,29 +1,34 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { analyzeSemanticRepoDiff } from "./graph/index.js";
-import { renderHostedThumbnailsMarkdown, uploadProofPacketToCloud } from "./cloud/uploader.js";
+import { uploadCanaryToCloud, renderHostedThumbnailsMarkdown, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
+import { analyzeSemanticRepoDiff } from "./graph/index.js";
+import { loadPinnedInvariants, pinInvariant, removePinnedInvariant } from "./graph/pinnedInvariants.js";
 import { runInitWizard } from "./init/initWizard.js";
 import { formatAgentJson, startMcpStdioServer } from "./mcp/server.js";
+import { computeVerdict, renderMarkdownReport, renderTriageSummary, writeProofPacket } from "./reportGenerator.js";
+import { emitPlaywrightSpec } from "./specEmitter.js";
+import type { MoneyPathStep, ProofGateConfig, ProofPacket, RouteImpact } from "./types.js";
 import {
   probeCrossTenantIdor,
   probeMalformedInputs,
   probeUnauthenticatedApiRoutes,
 } from "./verifier/apiProber.js";
 import { verifyRoutesWithBrowserEngine } from "./verifier/browserEngine.js";
-import { computeVerdict, renderMarkdownReport, writeProofPacket } from "./reportGenerator.js";
-import { emitPlaywrightSpec } from "./specEmitter.js";
-import type { ProofGateConfig, ProofPacket, RouteImpact } from "./types.js";
+import { saveMoneyPathToConfig } from "./verifier/moneyPaths.js";
+import { runSmokeCanary } from "./verifier/smokeCanary.js";
 
 interface CliOpts {
   repo: string;
   base: string;
   head: string;
   url: string;
+  siteUrl?: string;
   baseUrl?: string;
   out: string;
   routes: string[];
+  healthPaths: string[];
   loginEmail?: string;
   loginUrl?: string;
   secondLoginEmail?: string;
@@ -40,19 +45,44 @@ interface CliOpts {
   upload: boolean;
   cloudUrl?: string;
   token?: string;
+  slackWebhook?: string;
   format: "human" | "agent-json";
   force: boolean;
+  installHook: boolean;
+  // `pin` & `record` options
+  title?: string;
+  pattern?: string;
+  glob?: string;
+  severity?: "blocker" | "warning";
+  kind?: "forbid-regex" | "require-regex";
+  detail?: string;
+  list: boolean;
+  removeId?: string;
+  name?: string;
+  stepsJson?: string;
 }
 
 function printHelp(): void {
-  console.log(`ProofGate — Deterministic PR Proof-of-Work Engine
+  console.log(`ProofGate — Autonomous Safety Net for Shipping Agent-Written Code
 
 Commands:
-  proofgate init [--repo <path>] [--force]
-      Scan a repository and generate proofgate.json + .github/workflows/proofgate.yml
+  proofgate init [--repo <path>] [--hook] [--force]
+      Initialize proofgate.json, .github/workflows/proofgate.yml, and optional .githooks/pre-push
 
   proofgate check --url http://127.0.0.1:4400 [options]
-      Verify changed routes, API auth/500-fuzz/IDOR boundaries, SQL migrations, and visual diffs
+      Run Anti-Cheat guards, pinned invariants, Living Money Paths, AST/SQL gates, and live Chromium + API proofs
+
+  proofgate mcp
+      Start the zero-dep JSON-RPC 2.0 stdio MCP server for Claude Code, Codex, Cursor, and Antigravity
+
+  proofgate smoke --url https://app.example.com [--site-url https://example.com] [--slack-webhook <url>]
+      Run a 10-second post-deploy production canary (/healthz, /readyz, TLS/HSTS, live Chromium routes & assets)
+
+  proofgate pin --title "..." --pattern "<regex>" [--glob "web/**"] [--severity blocker|warning]
+      Lock a permanent "Never Regress Twice" invariant into .proofgate/invariants.json (also --list, --remove <id>)
+
+  proofgate record --name "Checkout flow" --steps '[{"action":"goto","url":"/billing"},...]'
+      Save a declarative Living Money Path into proofgate.json
 
 Options (check):
   --repo <path>                Git repository path (default: cwd)
@@ -61,19 +91,9 @@ Options (check):
   --url <url>                  Live head/preview URL to verify
   --base-url <url>             Optional base URL for Before-vs-After pixel diffing
   --routes <r1,r2>             Explicit routes to verify (otherwise traced via AST import graph)
-  --login-email <email>        Primary user email to sign in via login form
-  --login-url <path>           Login route path (default: /)
-  --second-login-email <email> Secondary user email for cross-tenant IDOR verification
-  --second-login-url <path>    Secondary login route path (default: /)
-  --storm-threshold <n>        Requests per 3s to flag as network storm (default: 10)
-  --config <path>              Path to proofgate.json
-  --out <dir>                  Output directory (default: ./proofgate-report)
-  --emit-playwright <path>     Export verified flows as a portable Playwright .spec.ts file
-  --post-pr-comment            Post or update a sticky GitHub PR comment (uses GITHUB_TOKEN)
-  --github-repo <owner/repo>   GitHub repository (defaults to GITHUB_REPOSITORY)
-  --pr-number <n>              GitHub PR number (auto-detected from GITHUB_EVENT_PATH)
-  --artifact-url <url>         Link to Proof Packet artifact in the PR comment
-  --skip-browser               Run AST/SQL/static invariants only`);
+  --format human|agent-json    Output compact 4-signal triage or structured agent-json
+  --upload                     Upload Proof Packet to ProofGate Cloud (uses PROOFGATE_TOKEN)
+  --skip-browser               Run Anti-Cheat / AST / SQL / Pinned Invariants only`);
 }
 
 function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
@@ -87,11 +107,14 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     url: "",
     out: path.join(process.cwd(), "proofgate-report"),
     routes: [],
+    healthPaths: [],
     skipBrowser: false,
     postPrComment: false,
     upload: false,
     format: "human",
     force: false,
+    installHook: false,
+    list: false,
   };
 
   for (let i = start; i < argv.length; i++) {
@@ -101,9 +124,11 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--base") opts.base = next();
     else if (a === "--head") opts.head = next();
     else if (a === "--url") opts.url = next();
+    else if (a === "--site-url") opts.siteUrl = next();
     else if (a === "--base-url") opts.baseUrl = next();
     else if (a === "--out") opts.out = path.resolve(next());
     else if (a === "--routes") opts.routes = next().split(",").map((s) => s.trim()).filter(Boolean);
+    else if (a === "--health") opts.healthPaths = next().split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--login-email") opts.loginEmail = next();
     else if (a === "--login-url") opts.loginUrl = next();
     else if (a === "--second-login-email") opts.secondLoginEmail = next();
@@ -120,8 +145,20 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--upload") opts.upload = true;
     else if (a === "--cloud-url") opts.cloudUrl = next();
     else if (a === "--token") opts.token = next();
+    else if (a === "--slack-webhook") opts.slackWebhook = next();
     else if (a === "--format") opts.format = next() === "agent-json" ? "agent-json" : "human";
     else if (a === "--force") opts.force = true;
+    else if (a === "--hook") opts.installHook = true;
+    else if (a === "--title") opts.title = next();
+    else if (a === "--pattern") opts.pattern = next();
+    else if (a === "--glob") opts.glob = next();
+    else if (a === "--severity") opts.severity = next() === "warning" ? "warning" : "blocker";
+    else if (a === "--kind") opts.kind = next() === "require-regex" ? "require-regex" : "forbid-regex";
+    else if (a === "--detail") opts.detail = next();
+    else if (a === "--list") opts.list = true;
+    else if (a === "--remove") opts.removeId = next();
+    else if (a === "--name") opts.name = next();
+    else if (a === "--steps") opts.stepsJson = next();
     else if (a === "--help" || a === "-h") {
       printHelp();
       process.exit(0);
@@ -162,16 +199,111 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   }
 
   if (cmd === "init") {
-    const res = runInitWizard(opts.repo, { force: opts.force });
+    const res = runInitWizard(opts.repo, { force: opts.force, installHook: opts.installHook });
     console.log(`ProofGate initialized for ${opts.repo}`);
     console.log(`  Detected stack:  ${res.detection.stack.join(", ")}`);
     console.log(`  Detected routes: ${res.detection.detectedRoutes.join(", ")}`);
     console.log(`  Config:          ${res.configPath} (${res.configWritten ? "created" : "kept existing — use --force to overwrite"})`);
     console.log(`  GitHub Action:   ${res.workflowPath} (${res.workflowWritten ? "created" : "kept existing — use --force to overwrite"})`);
-    console.log(`\nNext 2 steps:`);
-    console.log(`  1. Run locally against your dev server:`);
-    console.log(`     proofgate check --url http://127.0.0.1:${res.detection.defaultPort} --base HEAD~1 --head HEAD`);
-    console.log(`  2. Commit proofgate.json + .github/workflows/proofgate.yml and open a PR.`);
+    if (opts.installHook) {
+      console.log(`  Pre-push hook:   ${res.hookPath} (${res.hookWritten ? "installed — activate with: git config core.hooksPath .githooks" : "kept existing"})`);
+    }
+    console.log(`\nAutonomous Agent Loop:`);
+    console.log(`  1. Add MCP server to Claude Code / Codex / Cursor:  proofgate mcp`);
+    console.log(`  2. Run pre-push check locally:                      proofgate check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
+    return null;
+  }
+
+  if (cmd === "pin") {
+    if (opts.list) {
+      const list = loadPinnedInvariants(opts.repo);
+      if (opts.format === "agent-json") {
+        console.log(JSON.stringify({ invariants: list }, null, 2));
+      } else if (list.length === 0) {
+        console.log("No pinned invariants yet. Run: proofgate pin --title \"...\" --pattern \"...\"");
+      } else {
+        for (const inv of list) {
+          console.log(`  ${inv.id}  [${inv.severity.toUpperCase()} · ${inv.kind}]  ${inv.title}  /${inv.pattern}/${inv.fileGlob ? ` (${inv.fileGlob})` : ""}`);
+        }
+      }
+      return null;
+    }
+    if (opts.removeId) {
+      const removed = removePinnedInvariant(opts.repo, opts.removeId);
+      if (!removed) throw new Error(`Invariant ${opts.removeId} not found.`);
+      console.log(`Removed pinned invariant ${opts.removeId}`);
+      return null;
+    }
+    if (!opts.title || !opts.pattern) {
+      throw new Error("proofgate pin requires --title and --pattern (or --list / --remove <id>)");
+    }
+    const { invariant, filePath } = pinInvariant(opts.repo, {
+      title: opts.title,
+      pattern: opts.pattern,
+      severity: opts.severity,
+      kind: opts.kind,
+      fileGlob: opts.glob,
+      detail: opts.detail,
+    });
+    console.log(`Pinned permanent invariant "${invariant.title}" (${invariant.id}) -> ${filePath}`);
+    return null;
+  }
+
+  if (cmd === "record") {
+    if (!opts.name) {
+      throw new Error("proofgate record requires --name \"<Money path name>\" and --steps '<JSON array>' (or --routes /a,/b)");
+    }
+    let steps: MoneyPathStep[];
+    if (opts.stepsJson) {
+      steps = JSON.parse(opts.stepsJson) as MoneyPathStep[];
+    } else if (opts.routes.length > 0) {
+      steps = opts.routes.map((r) => ({ action: "goto", url: r }));
+    } else {
+      steps = [{ action: "goto", url: "/" }, { action: "reload" }];
+    }
+    const saved = saveMoneyPathToConfig(opts.repo, { name: opts.name, steps });
+    console.log(`Saved Living Money Path "${opts.name}" (${steps.length} step(s)) -> ${saved.configPath} (${saved.totalPaths} total path(s))`);
+    return null;
+  }
+
+  if (cmd === "smoke") {
+    const config = loadConfig(opts.repo, opts.configPath);
+    const targetUrl = opts.url;
+    if (!targetUrl) throw new Error("proofgate smoke requires --url https://app.yourproduct.com");
+    const canary = await runSmokeCanary({
+      targetUrl,
+      siteUrl: opts.siteUrl || config.smoke?.siteUrl,
+      routes: opts.routes.length > 0 ? opts.routes : config.smoke?.routes,
+      healthPaths: opts.healthPaths.length > 0 ? opts.healthPaths : config.smoke?.healthPaths,
+      slackWebhookUrl: opts.slackWebhook || process.env.PROOFGATE_SLACK_WEBHOOK,
+      skipBrowser: opts.skipBrowser,
+    });
+    if (opts.format === "agent-json") {
+      console.log(JSON.stringify(canary, null, 2));
+    } else {
+      console.log(`\nProofGate Production Canary: ${canary.verdict}`);
+      console.log(`  ${canary.summary}`);
+      for (const h of canary.healthChecks) {
+        console.log(`  [${h.passed ? "PASS" : "FAIL"}] ${h.path} -> HTTP ${h.status} (${h.latencyMs}ms)`);
+      }
+      if (canary.tlsCheck) {
+        console.log(`  [${canary.tlsCheck.httpsEnforced ? "PASS" : "FAIL"}] TLS: ${canary.tlsCheck.note}`);
+      }
+      for (const r of canary.routes) {
+        console.log(
+          `  [${r.passed ? "PASS" : "FAIL"}] ${r.url} -> HTTP ${r.status} (${r.latencyMs}ms, ${r.consoleErrors.length} console err, ${r.failedAssets.length} broken assets)`
+        );
+      }
+    }
+    const token = opts.token || process.env.PROOFGATE_TOKEN || "";
+    if (opts.upload && token) {
+      const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+      const up = await uploadCanaryToCloud(canary, { cloudUrl, token });
+      console.log(`  Uploaded canary ${up.canary_id} (${up.verdict}) to ${cloudUrl}`);
+    }
+    if (canary.verdict === "BLOCK") {
+      throw new Error(canary.summary);
+    }
     return null;
   }
 
@@ -199,11 +331,15 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   }
   const compareBaseUrl = opts.baseUrl || config.baseUrl;
 
-  console.log(`Building AST Semantic Change Graph (${opts.base}..${opts.head}) in ${opts.repo}...`);
+  if (opts.format !== "agent-json") {
+    console.log(`Building AST Semantic Change Graph (${opts.base}..${opts.head}) in ${opts.repo}...`);
+  }
   const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, config);
-  console.log(
-    `  ${diff.files.length} files (+${diff.totalAdded}/-${diff.totalRemoved}), ${diff.findings.length} AST/SQL finding(s), ${diff.changedApiRoutes.length} API route(s), ${diff.routeImpacts.length} AST-traced UI route(s)`
-  );
+  if (opts.format !== "agent-json") {
+    console.log(
+      `  ${diff.files.length} files (+${diff.totalAdded}/-${diff.totalRemoved}), ${diff.findings.length} AST/Anti-Cheat/SQL finding(s), ${diff.changedApiRoutes.length} API route(s), ${diff.routeImpacts.length} AST-traced UI route(s)`
+    );
+  }
 
   const routeTargets: RouteImpact[] = [];
   const seenRoutes = new Set<string>();
@@ -234,12 +370,15 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   let authProbes: ProofPacket["authProbes"] = [];
   let fuzzProbes: ProofPacket["fuzzProbes"] = [];
   let idorProbes: ProofPacket["idorProbes"] = [];
+  let moneyPaths: ProofPacket["moneyPaths"] = [];
   let routes: ProofPacket["routes"] = [];
 
   if (!opts.skipBrowser && opts.url) {
-    console.log(
-      `Auditing ${routeTargets.length} route(s) in headless Chromium${compareBaseUrl ? ` (with Before/After visual diff vs ${compareBaseUrl})` : ""}...`
-    );
+    if (opts.format !== "agent-json") {
+      console.log(
+        `Auditing ${routeTargets.length} route(s)${config.moneyPaths?.length ? ` + ${config.moneyPaths.length} money path(s)` : ""} in headless Chromium${compareBaseUrl ? ` (with Before/After visual diff vs ${compareBaseUrl})` : ""}...`
+      );
+    }
     const browserOut = await verifyRoutesWithBrowserEngine(
       opts.url,
       routeTargets,
@@ -248,13 +387,18 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       compareBaseUrl
     );
     routes = browserOut.routes;
+    moneyPaths = browserOut.moneyPaths;
 
     const protectedCount = diff.changedApiRoutes.filter((r) => r.likelyProtected).length;
-    console.log(`Running API Boundary Proofs (${protectedCount} auth probe(s) + malformed-input 500 fuzzer)...`);
+    if (opts.format !== "agent-json") {
+      console.log(`Running API Boundary Proofs (${protectedCount} auth probe(s) + malformed-input 500 fuzzer)...`);
+    }
     authProbes = await probeUnauthenticatedApiRoutes(opts.url, diff.changedApiRoutes, config);
     fuzzProbes = await probeMalformedInputs(opts.url, diff.changedApiRoutes, browserOut.ownerCookieHeader);
     if (config.idorProbes && config.idorProbes.length > 0 && browserOut.secondUserCookieHeader) {
-      console.log(`Running ${config.idorProbes.length} cross-tenant IDOR isolation probe(s)...`);
+      if (opts.format !== "agent-json") {
+        console.log(`Running ${config.idorProbes.length} cross-tenant IDOR isolation probe(s)...`);
+      }
       idorProbes = await probeCrossTenantIdor(
         opts.url,
         browserOut.ownerCookieHeader,
@@ -273,6 +417,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     authProbes,
     fuzzProbes,
     idorProbes,
+    moneyPaths,
     routes,
   };
   const { verdict, summary } = computeVerdict(partial);
@@ -286,9 +431,10 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   if (opts.format === "agent-json") {
     console.log(JSON.stringify(formatAgentJson(packet), null, 2));
   } else {
+    console.log(renderTriageSummary(packet));
     console.log(`\nProofGate Verdict: ${verdict}`);
     console.log(`  ${summary}`);
-    console.log(`  Markdown PR comment: ${out.markdownPath}`);
+    console.log(`  Markdown Report:     ${out.markdownPath}`);
     console.log(`  Visual Proof Packet: ${out.htmlPath}`);
     if (packet.emittedSpecPath) {
       console.log(`  Playwright Spec:     ${packet.emittedSpecPath}`);
@@ -309,7 +455,9 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       prNumber,
       prTitle: opts.prTitle,
     });
-    console.log(`  Cloud Review URL:    ${uploaded.review_url} (verdict: ${uploaded.verdict})`);
+    if (opts.format !== "agent-json") {
+      console.log(`  Cloud Review URL:    ${uploaded.review_url} (verdict: ${uploaded.verdict})`);
+    }
     hostedSection = renderHostedThumbnailsMarkdown(uploaded);
     if (uploaded.verdict === "BLOCK") {
       packet.verdict = "BLOCK";

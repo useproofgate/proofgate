@@ -13,8 +13,10 @@ export interface InitResult {
   detection: InitRepoDetection;
   configPath: string;
   workflowPath: string;
+  hookPath: string;
   configWritten: boolean;
   workflowWritten: boolean;
+  hookWritten: boolean;
 }
 
 function fileExists(repoPath: string, rel: string): boolean {
@@ -131,14 +133,30 @@ jobs:
 `;
 }
 
+export function renderPrePushHook(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+# ProofGate pre-push autonomous safety gate
+# Runs anti-cheat, SQL migration, pinned invariants, and AST diff checks before code hits origin.
+if command -v proofgate >/dev/null 2>&1; then
+  proofgate check --base HEAD~1 --head WORKTREE --skip-browser
+else
+  npx --yes proofgate check --base HEAD~1 --head WORKTREE --skip-browser
+fi
+`;
+}
+
 export function runInitWizard(
   repoPath: string,
-  opts: { force?: boolean } = {}
+  opts: { force?: boolean; installHook?: boolean } = {}
 ): InitResult {
   const detection = detectRepoStack(repoPath);
   const configPath = path.join(repoPath, "proofgate.json");
   const workflowDir = path.join(repoPath, ".github", "workflows");
   const workflowPath = path.join(workflowDir, "proofgate.yml");
+  const hookDir = path.join(repoPath, ".githooks");
+  const hookPath = path.join(hookDir, "pre-push");
 
   let configWritten = false;
   if (!fs.existsSync(configPath) || opts.force) {
@@ -153,11 +171,20 @@ export function runInitWizard(
     workflowWritten = true;
   }
 
+  let hookWritten = false;
+  if (opts.installHook && (!fs.existsSync(hookPath) || opts.force)) {
+    fs.mkdirSync(hookDir, { recursive: true });
+    fs.writeFileSync(hookPath, renderPrePushHook(), { encoding: "utf8", mode: 0o755 });
+    hookWritten = true;
+  }
+
   return {
     detection,
     configPath,
     workflowPath,
+    hookPath,
     configWritten,
     workflowWritten,
+    hookWritten,
   };
 }

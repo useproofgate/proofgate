@@ -9,9 +9,10 @@ import type {
   ProofGateConfig,
   UnverifiedFile,
 } from "../types.js";
+import { analyzeAntiCheat } from "./antiCheat.js";
 import { isPublicApiPath, parseGoRouterSource } from "./goRouter.js";
+import { evaluatePinnedInvariants } from "./pinnedInvariants.js";
 import { analyzeSqlMigrationSafety } from "./sqlMigration.js";
-import { analyzeTestWeakening } from "./testWeakening.js";
 import { buildTsSemanticGraph, isTestFilePath } from "./tsGraph.js";
 
 function git(repoPath: string, args: string[]): string {
@@ -242,9 +243,10 @@ export function analyzeSemanticRepoDiff(
 
   const unifiedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
   const { addedLinesByFile, findings } = parseUnifiedDiffHunks(unifiedDiff, files, config);
-  findings.push(...analyzeTestWeakening(unifiedDiff));
+  findings.push(...analyzeAntiCheat(unifiedDiff, repoPath));
 
   const changedFilePaths = files.filter((f) => f.status !== "D").map((f) => f.path);
+  findings.push(...evaluatePinnedInvariants(repoPath, unifiedDiff, changedFilePaths));
 
   // 1. TS/TSX/JS AST Semantic Graph
   const tsGraph = buildTsSemanticGraph(repoPath, changedFilePaths, addedLinesByFile, Boolean(config.allowMailto));

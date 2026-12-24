@@ -19,6 +19,7 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
   const failedAuthProbes = packet.authProbes.filter((p) => !p.passed).length;
   const failedFuzzProbes = packet.fuzzProbes.filter((p) => !p.passed).length;
   const failedIdorProbes = packet.idorProbes.filter((p) => !p.passed).length;
+  const failedMoneyPaths = (packet.moneyPaths ?? []).filter((m) => !m.passed).length;
   const failedRoutes = packet.routes.filter((r) => !r.passed).length;
   const modalWarnings = packet.routes.reduce(
     (sum, r) => sum + r.desktop.modalsTested.filter((m) => m.issues.length > 0).length,
@@ -41,17 +42,19 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     failedAuthProbes > 0 ||
     failedFuzzProbes > 0 ||
     failedIdorProbes > 0 ||
+    failedMoneyPaths > 0 ||
     failedRoutes > 0
   ) {
     const parts: string[] = [];
-    if (blockers > 0) parts.push(`${blockers} static/AST blocker(s)`);
+    if (blockers > 0) parts.push(`${blockers} static/AST/anti-cheat blocker(s)`);
+    if (failedMoneyPaths > 0) parts.push(`${failedMoneyPaths} living money path(s) regressed`);
     if (failedAuthProbes > 0) parts.push(`${failedAuthProbes} unauthenticated API auth leak(s)`);
     if (failedFuzzProbes > 0) parts.push(`${failedFuzzProbes} API 500-crash/stack-leak failure(s)`);
     if (failedIdorProbes > 0) parts.push(`${failedIdorProbes} cross-tenant IDOR leak(s)`);
     if (failedRoutes > 0) parts.push(`${failedRoutes}/${packet.routes.length} route(s) failed browser verification`);
     return {
       verdict: "BLOCK",
-      summary: `Blocked: ${parts.join(", ")}. Fix before merging.`,
+      summary: `Blocked: ${parts.join(", ")}. Fix before shipping.`,
     };
   }
 
@@ -65,8 +68,37 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
 
   return {
     verdict: "PASS",
-    summary: `All ${packet.routes.length} route(s), ${packet.authProbes.length} auth probe(s), ${packet.fuzzProbes.length} fuzz probe(s), ${packet.idorProbes.length} IDOR probe(s), and AST invariants passed.`,
+    summary: `All ${packet.routes.length} route(s), ${(packet.moneyPaths ?? []).length} money path(s), ${packet.authProbes.length} auth probe(s), ${packet.fuzzProbes.length} fuzz probe(s), ${packet.idorProbes.length} IDOR probe(s), and anti-cheat/AST invariants passed.`,
   };
+}
+
+/**
+ * 10-Second "Safe to Ship?" Triage View (4 blunt signals for high-velocity shipping).
+ */
+export function renderTriageSummary(packet: ProofPacket): string {
+  const brokenCount =
+    packet.routes.filter((r) => !r.passed).length +
+    (packet.moneyPaths ?? []).filter((m) => !m.passed).length +
+    packet.authProbes.filter((p) => !p.passed).length +
+    packet.fuzzProbes.filter((p) => !p.passed).length +
+    packet.idorProbes.filter((p) => !p.passed).length;
+
+  const cheatyFindings = packet.diff.findings.filter(
+    (f) => f.severity === "blocker" || f.category === "anticheat" || f.category === "invariant" || f.category === "security" || f.category === "auth"
+  );
+  const changedScreens = packet.routes
+    .filter((r) => r.desktop.visualDiff?.changed)
+    .map((r) => `${r.route} (${r.desktop.visualDiff?.diffPercent.toFixed(2)}%)`);
+  const blindSpots = packet.diff.unverifiedFiles ?? [];
+
+  const lines = [
+    `\nSafe to Ship?  ${packet.verdict}`,
+    `  1. Anything broken?         ${brokenCount === 0 ? "NO — routes, money paths & API boundaries green" : `YES — ${brokenCount} failure(s)`}`,
+    `  2. Cheaty / risky changes?  ${cheatyFindings.length === 0 ? "NO — 0 anti-cheat, env-drift, SQL, or invariant violations" : `YES — ${cheatyFindings.length} finding(s): ${cheatyFindings.slice(0, 2).map((f) => f.title).join("; ")}`}`,
+    `  3. Visually changed screens ${changedScreens.length === 0 ? "NONE — all screens matched baseline" : changedScreens.join(", ")}`,
+    `  4. Blind spots (0 hits)     ${blindSpots.length === 0 ? "NONE" : `${blindSpots.length} file(s): ${blindSpots.slice(0, 3).map((b) => b.path).join(", ")}`}`,
+  ];
+  return lines.join("\n");
 }
 
 export function renderMarkdownReport(packet: ProofPacket): string {

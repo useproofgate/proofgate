@@ -5,6 +5,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import type {
   LoginConfig,
   ModalCheckResult,
+  MoneyPathResult,
   NetworkIssue,
   NetworkStormIssue,
   ProofGateConfig,
@@ -12,6 +13,7 @@ import type {
   RouteVerification,
   ViewportAuditResult,
 } from "../types.js";
+import { runMoneyPaths } from "./moneyPaths.js";
 import { computeVisualDiff } from "./visualDiff.js";
 
 const DESTRUCTIVE_LABEL_RE =
@@ -412,6 +414,7 @@ async function auditViewport(
 
 export interface BrowserRunOutput {
   routes: RouteVerification[];
+  moneyPaths: MoneyPathResult[];
   ownerCookieHeader?: string;
   secondUserCookieHeader?: string;
 }
@@ -492,9 +495,14 @@ export async function verifyRoutesWithBrowserEngine(
       });
     }
 
+    const moneyPaths =
+      config.moneyPaths && config.moneyPaths.length > 0
+        ? await runMoneyPaths(ctx, headUrl, config.moneyPaths, outDir)
+        : [];
+
     if (baseCtx) await baseCtx.close();
     await ctx.close();
-    return { routes: results, ownerCookieHeader, secondUserCookieHeader };
+    return { routes: results, moneyPaths, ownerCookieHeader, secondUserCookieHeader };
   } finally {
     await browser.close();
   }

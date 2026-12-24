@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { analyzeAntiCheat } from "./graph/antiCheat.js";
 import { parseGoRouterSource } from "./graph/goRouter.js";
+import { evaluatePinnedInvariants, pinInvariant } from "./graph/pinnedInvariants.js";
 import { analyzeSqlMigrationSafety } from "./graph/sqlMigration.js";
 import { analyzeTestWeakening } from "./graph/testWeakening.js";
 import { buildTsSemanticGraph } from "./graph/tsGraph.js";
@@ -10,9 +12,11 @@ import { formatAgentJson } from "./mcp/server.js";
 import { parseUnifiedDiffHunks } from "./graph/index.js";
 import { STICKY_MARKER, upsertGitHubPrComment } from "./github/comment.js";
 import { runInitWizard } from "./init/initWizard.js";
-import { computeVerdict, renderHtmlReport, renderMarkdownReport } from "./reportGenerator.js";
+import { computeVerdict, renderHtmlReport, renderMarkdownReport, renderTriageSummary } from "./reportGenerator.js";
 import { emitPlaywrightSpec } from "./specEmitter.js";
 import type { DiffFileStat, ProofPacket } from "./types.js";
+import { saveMoneyPathToConfig } from "./verifier/moneyPaths.js";
+import { runSmokeCanary } from "./verifier/smokeCanary.js";
 
 describe("parseGoRouterSource (brace-scoped chi parser)", () => {
   it("resolves nested r.Route prefixes and accurately tracks auth middleware scope", () => {
@@ -375,5 +379,143 @@ describe("analyzeTestWeakening & formatAgentJson", () => {
     });
     expect(agent.unverifiedSurface).toHaveLength(1);
     expect(agent.unverifiedSurface[0].path).toBe("api/worker.go");
+    expect(agent.triage.blindSpotCount).toBe(1);
+  });
+});
+
+describe("Autonomous Safety Net (Anti-Cheat, Pinned Invariants, Money Paths, Smoke Canary)", () => {
+  it("catches dead UI no-op handlers, mock leaks, undeclared env var drift, and silent error swallowing", () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "proofgate-ac-"));
+    try {
+      fs.writeFileSync(path.join(tmpRepo, ".env.example"), "DATABASE_URL=postgres://...\nDECLARED_KEY=1\n");
+      const diff = [
+        "diff --git a/web/src/Billing.tsx b/web/src/Billing.tsx",
+        "@@ -1,2 +1,7 @@",
+        "+const MOCK_INVOICES = [{ id: 1 }];",
+        "+export function Billing() {",
+        "+  const key = import.meta.env.VITE_UNDECLARED_PUBLISHABLE_KEY;",
+        "+  try { fetch('/api'); } catch {}",
+        "+  return <button onClick={() => {}}>Pay</button>;",
+        "+}",
+        "diff --git a/api/billing.go b/api/billing.go",
+        "@@ -1,2 +1,5 @@",
+        "+func charge() {",
+        "+  _ = os.Getenv(\"DECLARED_KEY\")",
+        "+  secret := os.Getenv(\"NEW_RAILWAY_SECRET\")",
+        "+  _ = store.SaveBilling(secret)",
+        "+}",
+      ].join("\n");
+
+      const findings = analyzeAntiCheat(diff, tmpRepo);
+      expect(findings.some((f) => f.id.startsWith("anticheat:noop-handler:"))).toBe(true);
+      expect(findings.some((f) => f.id.startsWith("anticheat:mock-leak:"))).toBe(true);
+      expect(findings.some((f) => f.id.includes("VITE_UNDECLARED_PUBLISHABLE_KEY"))).toBe(true);
+      expect(findings.some((f) => f.id.includes("NEW_RAILWAY_SECRET"))).toBe(true);
+      // DECLARED_KEY is in .env.example -> must NOT trigger env drift!
+      expect(findings.some((f) => f.id.includes("DECLARED_KEY"))).toBe(false);
+      expect(findings.some((f) => f.id.startsWith("anticheat:silent-catch:"))).toBe(true);
+      expect(findings.some((f) => f.id.startsWith("anticheat:ignored-go-err:"))).toBe(true);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces permanently pinned 'Never Regress Twice' invariants across future diffs", () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "proofgate-pin-"));
+    try {
+      const { invariant } = pinInvariant(tmpRepo, {
+        title: "No Python-style (?i) inline regex flag in JS/TS",
+        pattern: "\\(\\?i\\)",
+        fileGlob: "web/**",
+        severity: "blocker",
+      });
+      expect(invariant.id).toContain("inv_");
+
+      const diff = [
+        "diff --git a/web/src/search.ts b/web/src/search.ts",
+        "@@ -1,1 +1,2 @@",
+        "+const re = new RegExp('(?i)billing');",
+      ].join("\n");
+
+      const hits = evaluatePinnedInvariants(tmpRepo, diff, ["web/src/search.ts"]);
+      expect(hits).toHaveLength(1);
+      expect(hits[0].severity).toBe("blocker");
+      expect(hits[0].title).toContain("No Python-style (?i)");
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("saves Living Money Paths, installs pre-push hook, renders 4-signal triage, and runs smoke canary", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "proofgate-mp-"));
+    try {
+      const initRes = runInitWizard(tmpRepo, { installHook: true });
+      expect(initRes.hookWritten).toBe(true);
+      expect(fs.existsSync(path.join(tmpRepo, ".githooks/pre-push"))).toBe(true);
+
+      const saved = saveMoneyPathToConfig(tmpRepo, {
+        name: "Create & reload resource",
+        steps: [
+          { action: "goto", url: "/runs" },
+          { action: "expectText", text: "ProofGate" },
+        ],
+      });
+      expect(saved.totalPaths).toBe(1);
+
+      const triage = renderTriageSummary({
+        generatedAt: "2026-12-24T00:00:00.000Z",
+        baseUrl: "http://127.0.0.1:8080",
+        durationMs: 900,
+        verdict: "BLOCK",
+        summary: "Blocked",
+        diff: {
+          repoPath: tmpRepo,
+          baseRef: "HEAD~1",
+          headRef: "WORKTREE",
+          branchName: "main",
+          headCommit: "worktree",
+          files: [],
+          totalAdded: 5,
+          totalRemoved: 0,
+          inferredUiRoutes: [],
+          routeImpacts: [],
+          changedApiRoutes: [],
+          unverifiedFiles: [{ path: "api/billing.go", added: 5, removed: 0, reason: "0 hits" }],
+          findings: [],
+        },
+        authProbes: [],
+        fuzzProbes: [],
+        idorProbes: [],
+        moneyPaths: [
+          {
+            name: "Checkout",
+            passed: false,
+            durationMs: 400,
+            failedStep: { index: 1, action: "click", target: "Pay", passed: false, durationMs: 400, error: "Not found" },
+            steps: [],
+          },
+        ],
+        routes: [],
+      });
+      expect(triage).toContain("Safe to Ship?  BLOCK");
+      expect(triage).toContain("1. Anything broken?");
+      expect(triage).toContain("4. Blind spots (0 hits)");
+
+      // Smoke canary health check via mocked fetch (skipBrowser for pure unit test)
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => new Response('{"status":"ok"}', { status: 200 })) as unknown as typeof fetch;
+      try {
+        const canary = await runSmokeCanary({
+          targetUrl: "http://127.0.0.1:8080",
+          skipBrowser: true,
+        });
+        expect(canary.verdict).toBe("PASS");
+        expect(canary.healthChecks).toHaveLength(2);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

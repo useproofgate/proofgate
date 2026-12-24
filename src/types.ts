@@ -10,12 +10,78 @@ export interface DiffFileStat {
 export interface InvariantFinding {
   id: string;
   severity: Severity;
-  category: "security" | "auth" | "hygiene" | "scope" | "runtime";
+  category: "security" | "auth" | "hygiene" | "scope" | "runtime" | "anticheat" | "invariant";
   file: string;
   line?: number;
   title: string;
   detail: string;
   snippet?: string;
+}
+
+export interface PinnedInvariant {
+  id: string;
+  title: string;
+  severity: "blocker" | "warning";
+  kind: "forbid-regex" | "require-regex";
+  pattern: string;
+  fileGlob?: string;
+  detail?: string;
+  createdAt: string;
+}
+
+export interface MoneyPathStep {
+  action: "goto" | "fill" | "click" | "expectText" | "expectHidden" | "reload";
+  url?: string;
+  selector?: string;
+  label?: string;
+  value?: string;
+  text?: string;
+}
+
+export interface MoneyPathSpec {
+  name: string;
+  steps: MoneyPathStep[];
+}
+
+export interface MoneyPathStepResult {
+  index: number;
+  action: MoneyPathStep["action"];
+  target: string;
+  passed: boolean;
+  durationMs: number;
+  error?: string;
+}
+
+export interface MoneyPathResult {
+  name: string;
+  passed: boolean;
+  durationMs: number;
+  failedStep?: MoneyPathStepResult;
+  steps: MoneyPathStepResult[];
+  screenshotPath?: string;
+}
+
+export interface SmokeRouteCheck {
+  url: string;
+  status: number;
+  latencyMs: number;
+  consoleErrors: string[];
+  pageErrors: string[];
+  failedAssets: Array<{ method: string; url: string; status: number }>;
+  horizontalOverflowPx: number;
+  passed: boolean;
+}
+
+export interface SmokeCanaryResult {
+  generatedAt: string;
+  targetUrl: string;
+  siteUrl?: string;
+  verdict: "PASS" | "BLOCK";
+  summary: string;
+  durationMs: number;
+  healthChecks: Array<{ path: string; status: number; latencyMs: number; passed: boolean; note: string }>;
+  tlsCheck?: { httpsEnforced: boolean; hstsPresent: boolean; note: string };
+  routes: SmokeRouteCheck[];
 }
 
 export interface DiscoveredApiRoute {
@@ -173,6 +239,7 @@ export interface ProofPacket {
   authProbes: AuthProbeResult[];
   fuzzProbes: FuzzProbeResult[];
   idorProbes: IdorProbeResult[];
+  moneyPaths?: MoneyPathResult[];
   routes: RouteVerification[];
   emittedSpecPath?: string;
 }
@@ -209,4 +276,10 @@ export interface ProofGateConfig {
   allowMailto?: boolean;
   maxPrLines?: number;
   stormThreshold?: number;
+  moneyPaths?: MoneyPathSpec[];
+  smoke?: {
+    healthPaths?: string[];
+    routes?: string[];
+    siteUrl?: string;
+  };
 }

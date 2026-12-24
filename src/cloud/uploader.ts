@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import type { ProofPacket } from "../types.js";
+import type { ProofPacket, SmokeCanaryResult } from "../types.js";
 
 export interface CloudUploadOptions {
   cloudUrl: string;
@@ -58,6 +58,15 @@ export async function uploadProofPacketToCloud(
     lines_added: packet.diff.totalAdded,
     lines_removed: packet.diff.totalRemoved,
     unverified_files: packet.diff.unverifiedFiles ?? [],
+    money_paths: (packet.moneyPaths ?? []).map((m) => ({
+      name: m.name,
+      passed: m.passed,
+      duration_ms: m.durationMs,
+      failed_step: m.failedStep?.target ?? "",
+      error: m.failedStep?.error ?? "",
+      steps_total: m.steps.length,
+      steps_passed: m.steps.filter((s) => s.passed).length,
+    })),
     routes: packet.routes.map((r) => ({
       route: r.route,
       source: r.source,
@@ -148,4 +157,32 @@ export function renderHostedThumbnailsMarkdown(upload: CloudUploadResult): strin
     }
   }
   return lines.join("\n");
+}
+
+export async function uploadCanaryToCloud(
+  canary: SmokeCanaryResult,
+  opts: { cloudUrl: string; token: string }
+): Promise<{ canary_id: string; verdict: string }> {
+  const base = opts.cloudUrl.replace(/\/+$/, "");
+  const res = await fetch(`${base}/api/v1/ingest/canary`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${opts.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      target_url: canary.targetUrl,
+      site_url: canary.siteUrl ?? "",
+      verdict: canary.verdict,
+      summary: canary.summary,
+      duration_ms: canary.durationMs,
+      health_checks: canary.healthChecks,
+      routes: canary.routes,
+    }),
+  });
+  if (!res.ok) {
+    const errText = (await res.text()).slice(0, 240);
+    throw new Error(`ProofGate Cloud canary upload failed (HTTP ${res.status}): ${errText}`);
+  }
+  return (await res.json()) as { canary_id: string; verdict: string };
 }

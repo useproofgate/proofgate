@@ -1,21 +1,31 @@
-import readline from "node:readline";
-import path from "node:path";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
 import { analyzeSemanticRepoDiff } from "../graph/index.js";
+import { pinInvariant } from "../graph/pinnedInvariants.js";
+import { computeVerdict } from "../reportGenerator.js";
+import type { ProofGateConfig, ProofPacket, RouteImpact } from "../types.js";
 import {
   probeCrossTenantIdor,
   probeMalformedInputs,
   probeUnauthenticatedApiRoutes,
 } from "../verifier/apiProber.js";
 import { verifyRoutesWithBrowserEngine } from "../verifier/browserEngine.js";
-import { computeVerdict } from "../reportGenerator.js";
-import type { ProofPacket, RouteImpact } from "../types.js";
+import { runSmokeCanary } from "../verifier/smokeCanary.js";
 
 export interface AgentSummaryOutput {
   verdict: ProofPacket["verdict"];
   summary: string;
+  triage: {
+    anythingBroken: boolean;
+    cheatyOrRisky: boolean;
+    visuallyChangedRoutes: Array<{ route: string; diffPercent: number }>;
+    blindSpotCount: number;
+  };
   blockers: Array<{ kind: string; location: string; detail: string; repro?: string }>;
   warnings: Array<{ kind: string; location: string; detail: string }>;
+  moneyPaths: Array<{ name: string; passed: boolean; failedStep?: string; error?: string }>;
   unverifiedSurface: Array<{ path: string; added: number; removed: number; reason: string }>;
   tracePaths: string[];
   verifiedRoutes: string[];
@@ -36,6 +46,16 @@ export function formatAgentJson(packet: ProofPacket): AgentSummaryOutput {
     else if (f.severity === "warning") warnings.push(item);
   }
 
+  for (const m of packet.moneyPaths ?? []) {
+    if (!m.passed) {
+      blockers.push({
+        kind: "money-path",
+        location: `${m.name} -> ${m.failedStep?.target || "step"}`,
+        detail: m.failedStep?.error || "Money path regression",
+      });
+    }
+  }
+
   for (const p of packet.authProbes) {
     if (!p.passed) {
       blockers.push({ kind: "auth-probe", location: `${p.method} ${p.path}`, detail: p.note, repro: p.curlRepro });
@@ -52,8 +72,12 @@ export function formatAgentJson(packet: ProofPacket): AgentSummaryOutput {
     }
   }
 
+  const visuallyChangedRoutes: Array<{ route: string; diffPercent: number }> = [];
   for (const r of packet.routes) {
     if (r.tracePath) tracePaths.push(r.tracePath);
+    if (r.desktop.visualDiff?.changed) {
+      visuallyChangedRoutes.push({ route: r.route, diffPercent: r.desktop.visualDiff.diffPercent });
+    }
     for (const vp of [r.desktop, r.mobile]) {
       if (vp.horizontalOverflowPx > 0) {
         blockers.push({ kind: "layout-overflow", location: `${r.route} (${vp.viewport})`, detail: `${vp.horizontalOverflowPx}px horizontal overflow` });
@@ -79,11 +103,33 @@ export function formatAgentJson(packet: ProofPacket): AgentSummaryOutput {
     }
   }
 
+  const cheatyOrRisky = packet.diff.findings.some(
+    (f) => f.severity === "blocker" || f.category === "anticheat" || f.category === "invariant" || f.category === "security" || f.category === "auth"
+  );
+  const anythingBroken =
+    packet.routes.some((r) => !r.passed) ||
+    (packet.moneyPaths ?? []).some((m) => !m.passed) ||
+    packet.authProbes.some((p) => !p.passed) ||
+    packet.fuzzProbes.some((p) => !p.passed) ||
+    packet.idorProbes.some((p) => !p.passed);
+
   return {
     verdict: packet.verdict,
     summary: packet.summary,
+    triage: {
+      anythingBroken,
+      cheatyOrRisky,
+      visuallyChangedRoutes,
+      blindSpotCount: (packet.diff.unverifiedFiles ?? []).length,
+    },
     blockers,
     warnings,
+    moneyPaths: (packet.moneyPaths ?? []).map((m) => ({
+      name: m.name,
+      passed: m.passed,
+      failedStep: m.failedStep?.target,
+      error: m.failedStep?.error,
+    })),
     unverifiedSurface: packet.diff.unverifiedFiles ?? [],
     tracePaths,
     verifiedRoutes: packet.routes.map((r) => r.route),
@@ -97,10 +143,19 @@ interface JsonRpcReq {
   params?: Record<string, unknown>;
 }
 
+function loadRepoConfig(repo: string): ProofGateConfig {
+  const cfgPath = path.join(repo, "proofgate.json");
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(cfgPath, "utf8")) as ProofGateConfig;
+  } catch {
+    return {};
+  }
+}
+
 /**
- * Minimal, zero-dependency JSON-RPC 2.0 stdio MCP server (`proofgate mcp`)
- * allowing AI coding agents (Claude Code, Codex, Cursor, Antigravity) to
- * self-verify their branch before opening a PR.
+ * Zero-dependency JSON-RPC 2.0 stdio MCP server (`proofgate mcp`)
+ * powering the autonomous agent self-healing loop before code hits `main`.
  */
 export function startMcpStdioServer(): void {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -127,7 +182,7 @@ export function startMcpStdioServer(): void {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "proofgate", version: "0.4.0" },
+          serverInfo: { name: "proofgate", version: "0.5.0" },
         },
       });
       return;
@@ -145,14 +200,14 @@ export function startMcpStdioServer(): void {
             {
               name: "proofgate_check",
               description:
-                "Run deterministic PR Proof-of-Work verification (AST impact graph, test-weakening check, SQL migration safety, optional live Chromium + auth/500-fuzz probes) and return structured blockers, warnings, unverified surface, and repros.",
+                "Autonomous pre-push self-healing check (Anti-Cheat integrity, env drift, pinned invariants, SQL safety, living money paths, live Chromium + auth/500-fuzz probes). Defaults to head=WORKTREE and returns a deterministic 4-signal triage + agent-json failure packet.",
               inputSchema: {
                 type: "object",
                 properties: {
                   repo: { type: "string", description: "Absolute path to git repo" },
                   base: { type: "string", description: "Base ref (default HEAD~1)" },
                   head: { type: "string", description: "Head ref or WORKTREE (default WORKTREE)" },
-                  url: { type: "string", description: "Optional live local URL for browser + API boundary verification" },
+                  url: { type: "string", description: "Optional live local URL for browser, money-path & API verification" },
                   loginEmail: { type: "string", description: "Optional email to sign in before auditing" },
                 },
                 required: ["repo"],
@@ -161,7 +216,7 @@ export function startMcpStdioServer(): void {
             {
               name: "proofgate_unverified_surface",
               description:
-                "Analyze a git diff and return the exact AST-traced routes, discovered API endpoints, static/test-weakening findings, and unverified changed files with 0 live hits.",
+                "Analyze a git diff and return AST-traced routes, anti-cheat & pinned-invariant findings, and unverified changed files with 0 runtime hits.",
               inputSchema: {
                 type: "object",
                 properties: {
@@ -172,6 +227,38 @@ export function startMcpStdioServer(): void {
                 required: ["repo"],
               },
             },
+            {
+              name: "proofgate_smoke",
+              description:
+                "Run a fast post-deploy production canary checking /healthz, /readyz, HTTPS/HSTS, live Chromium routes, 0 console errors, and 0 broken asset chunks.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  url: { type: "string", description: "Live production app URL" },
+                  siteUrl: { type: "string", description: "Optional marketing site URL" },
+                  routes: { type: "array", items: { type: "string" } },
+                },
+                required: ["url"],
+              },
+            },
+            {
+              name: "proofgate_pin_invariant",
+              description:
+                "Lock a permanent 'Never Regress Twice' invariant into .proofgate/invariants.json so future agent runs can never reintroduce a fixed bug.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  repo: { type: "string" },
+                  title: { type: "string" },
+                  pattern: { type: "string", description: "JavaScript RegExp pattern to forbid or require" },
+                  kind: { type: "string", enum: ["forbid-regex", "require-regex"] },
+                  severity: { type: "string", enum: ["blocker", "warning"] },
+                  fileGlob: { type: "string", description: "Optional file glob like web/src/**" },
+                  detail: { type: "string" },
+                },
+                required: ["repo", "title", "pattern"],
+              },
+            },
           ],
         },
       });
@@ -180,14 +267,14 @@ export function startMcpStdioServer(): void {
 
     if (req.method === "tools/call") {
       try {
-        const params = (req.params || {}) as { name?: string; arguments?: Record<string, string> };
+        const params = (req.params || {}) as { name?: string; arguments?: Record<string, unknown> };
         const args = params.arguments || {};
-        const repo = path.resolve(args.repo || process.cwd());
-        const base = args.base || "HEAD~1";
-        const head = args.head || "WORKTREE";
+        const repo = path.resolve(String(args.repo || process.cwd()));
+        const base = String(args.base || "HEAD~1");
+        const head = String(args.head || "WORKTREE");
 
         if (params.name === "proofgate_unverified_surface") {
-          const diff = analyzeSemanticRepoDiff(repo, base, head, {});
+          const diff = analyzeSemanticRepoDiff(repo, base, head, loadRepoConfig(repo));
           send({
             id,
             result: {
@@ -211,36 +298,76 @@ export function startMcpStdioServer(): void {
           return;
         }
 
+        if (params.name === "proofgate_smoke") {
+          const smokeRes = await runSmokeCanary({
+            targetUrl: String(args.url || ""),
+            siteUrl: args.siteUrl ? String(args.siteUrl) : undefined,
+            routes: Array.isArray(args.routes) ? args.routes.map(String) : undefined,
+          });
+          send({
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(smokeRes, null, 2) }],
+            },
+          });
+          return;
+        }
+
+        if (params.name === "proofgate_pin_invariant") {
+          const pinned = pinInvariant(repo, {
+            title: String(args.title || ""),
+            pattern: String(args.pattern || ""),
+            kind: args.kind === "require-regex" ? "require-regex" : "forbid-regex",
+            severity: args.severity === "warning" ? "warning" : "blocker",
+            fileGlob: args.fileGlob ? String(args.fileGlob) : undefined,
+            detail: args.detail ? String(args.detail) : undefined,
+          });
+          send({
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(pinned, null, 2) }],
+            },
+          });
+          return;
+        }
+
         if (params.name === "proofgate_check") {
           const startedAt = Date.now();
-          const config = args.loginEmail ? { login: { url: "/", email: args.loginEmail } } : {};
+          const config = loadRepoConfig(repo);
+          if (args.loginEmail) {
+            config.login = { ...(config.login ?? {}), url: config.login?.url || "/", email: String(args.loginEmail) };
+          }
           const diff = analyzeSemanticRepoDiff(repo, base, head, config);
           let routes: ProofPacket["routes"] = [];
+          let moneyPaths: ProofPacket["moneyPaths"] = [];
           let authProbes: ProofPacket["authProbes"] = [];
           let fuzzProbes: ProofPacket["fuzzProbes"] = [];
           let idorProbes: ProofPacket["idorProbes"] = [];
 
           if (args.url) {
+            const url = String(args.url);
             const outDir = path.join(os.tmpdir(), `proofgate-mcp-${Date.now()}`);
             const targets: RouteImpact[] =
               diff.routeImpacts.length > 0
                 ? diff.routeImpacts
                 : [{ route: "/", source: "default", impactChains: [], changedFiles: [] }];
-            const bOut = await verifyRoutesWithBrowserEngine(args.url, targets, outDir, config);
+            const bOut = await verifyRoutesWithBrowserEngine(url, targets, outDir, config);
             routes = bOut.routes;
-            authProbes = await probeUnauthenticatedApiRoutes(args.url, diff.changedApiRoutes, config);
-            fuzzProbes = await probeMalformedInputs(args.url, diff.changedApiRoutes, bOut.ownerCookieHeader);
-            idorProbes = await probeCrossTenantIdor(args.url, bOut.ownerCookieHeader, bOut.secondUserCookieHeader, config);
+            moneyPaths = bOut.moneyPaths;
+            authProbes = await probeUnauthenticatedApiRoutes(url, diff.changedApiRoutes, config);
+            fuzzProbes = await probeMalformedInputs(url, diff.changedApiRoutes, bOut.ownerCookieHeader);
+            idorProbes = await probeCrossTenantIdor(url, bOut.ownerCookieHeader, bOut.secondUserCookieHeader, config);
           }
 
           const partial = {
             generatedAt: new Date().toISOString(),
-            baseUrl: args.url || "(static-only)",
+            baseUrl: args.url ? String(args.url) : "(static-only)",
             durationMs: Date.now() - startedAt,
             diff,
             authProbes,
             fuzzProbes,
             idorProbes,
+            moneyPaths,
             routes,
           };
           const packet: ProofPacket = { ...partial, ...computeVerdict(partial) };
