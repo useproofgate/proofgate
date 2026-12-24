@@ -395,10 +395,30 @@ export function startMcpStdioServer(): void {
           if (args.url) {
             const url = String(args.url);
             const outDir = path.join(os.tmpdir(), `proofgate-mcp-${Date.now()}`);
-            const targets: RouteImpact[] =
-              diff.routeImpacts.length > 0
-                ? diff.routeImpacts
-                : [{ route: "/", source: "default", impactChains: [], changedFiles: [] }];
+            const seen = new Set<string>();
+            const impactByRoute = new Map(diff.routeImpacts.map((r) => [r.route, r]));
+            const targets: RouteImpact[] = [];
+            for (const r of config.routes ?? []) {
+              if (!seen.has(r)) {
+                seen.add(r);
+                const ex = impactByRoute.get(r);
+                targets.push({
+                  route: r,
+                  source: ex ? "ast-graph" : "config",
+                  impactChains: ex?.impactChains ?? [],
+                  changedFiles: ex?.changedFiles ?? [],
+                });
+              }
+            }
+            for (const imp of diff.routeImpacts) {
+              if (!seen.has(imp.route)) {
+                seen.add(imp.route);
+                targets.push(imp);
+              }
+            }
+            if (targets.length === 0) {
+              targets.push({ route: "/", source: "default", impactChains: [], changedFiles: [] });
+            }
             const bOut = await verifyRoutesWithBrowserEngine(url, targets, outDir, config);
             routes = bOut.routes;
             moneyPaths = bOut.moneyPaths;

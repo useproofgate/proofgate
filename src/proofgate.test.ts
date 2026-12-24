@@ -13,7 +13,7 @@ import { verifyAddedDependencies } from "./graph/supplyChain.js";
 import { analyzeTestWeakening } from "./graph/testWeakening.js";
 import { buildTsSemanticGraph } from "./graph/tsGraph.js";
 import { formatAgentJson } from "./mcp/server.js";
-import { parseUnifiedDiffHunks } from "./graph/index.js";
+import { analyzeSemanticRepoDiff, parseUnifiedDiffHunks } from "./graph/index.js";
 import { STICKY_MARKER, upsertGitHubPrComment } from "./github/comment.js";
 import { runInitWizard } from "./init/initWizard.js";
 import { computeVerdict, renderHtmlReport, renderMarkdownReport, renderTriageSummary } from "./reportGenerator.js";
@@ -769,6 +769,46 @@ it("charges", () => {
       expect(weak.result.mutantsSurvived).toBe(1);
       expect(weak.findings[0].category).toBe("mutation");
       expect(fs.readFileSync(srcPath, "utf8")).toBe(origSource);
+
+      // 3. Nested binary expression (`role === 'admin' || role === 'owner'`) MUST mutate inner comparisons too!
+      const nestedSrc = `export function isAuthorized(role) {\n  return role === "admin" || role === "owner";\n}\n`;
+      fs.writeFileSync(srcPath, nestedSrc, "utf8");
+      const nested = runChangedLineMutationGate({
+        repoPath: tmpRepo,
+        addedLinesByFile: added,
+        testCommand: "node -e 'import(\"./auth.mjs\").then(m => { if (!m.isAuthorized(\"admin\")) process.exit(1); })'",
+      });
+      // Admin-only test does NOT assert the `role === "owner"` branch -> mutant MUST survive and BLOCK!
+      expect(nested.result.mutantsGenerated).toBe(3);
+      expect(nested.result.passed).toBe(false);
+      expect(nested.result.mutantsSurvived).toBeGreaterThanOrEqual(1);
+      expect(fs.readFileSync(srcPath, "utf8")).toBe(nestedSrc);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("includes untracked non-ignored files in WORKTREE diff analysis (so new migrations & files are never silently skipped)", () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "proofgate-untracked-"));
+    try {
+      const gitRun = (...args: string[]) => execFileSync("git", ["-C", tmpRepo, ...args], { stdio: "pipe" });
+      gitRun("init", "-b", "main");
+      gitRun("config", "user.email", "test@example.com");
+      gitRun("config", "user.name", "Test");
+      fs.writeFileSync(path.join(tmpRepo, "README.md"), "# demo\n");
+      gitRun("add", ".");
+      gitRun("commit", "-m", "init");
+
+      // Brand-new UNTRACKED migration file (never `git add`ed yet!)
+      fs.mkdirSync(path.join(tmpRepo, "migrations"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpRepo, "migrations/00002_drop.sql"),
+        "-- +goose Up\nALTER TABLE users DROP COLUMN legacy_id;\n"
+      );
+
+      const diff = analyzeSemanticRepoDiff(tmpRepo, "HEAD", "WORKTREE");
+      expect(diff.files.some((f) => f.path === "migrations/00002_drop.sql")).toBe(true);
+      expect(diff.findings.some((f) => f.id.startsWith("sql-destructive:migrations/00002_drop.sql"))).toBe(true);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }

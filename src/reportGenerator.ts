@@ -154,17 +154,30 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     };
   }
 
+  const passedParts: string[] = [];
+  if (packet.routes.length > 0) passedParts.push(`${packet.routes.length} route(s)`);
+  if ((packet.moneyPaths ?? []).length > 0) passedParts.push(`${(packet.moneyPaths ?? []).length} money path(s)`);
+  if (packet.authProbes.length > 0) passedParts.push(`${packet.authProbes.length} auth probe(s)`);
+  if (packet.fuzzProbes.length > 0) passedParts.push(`${packet.fuzzProbes.length} fuzz probe(s)`);
+  if (packet.idorProbes.length > 0) passedParts.push(`${packet.idorProbes.length} IDOR probe(s)`);
+  if (packet.mutations && packet.mutations.mutantsGenerated > 0) {
+    passedParts.push(`${packet.mutations.mutantsKilled}/${packet.mutations.mutantsGenerated} changed-line mutant(s) killed`);
+  }
+  if ((packet.migrationDryRuns ?? []).length > 0) {
+    passedParts.push(`${(packet.migrationDryRuns ?? []).length} Postgres migration dry-run(s)`);
+  }
+
   if (totalWarns > 0) {
     return {
       verdict: "WARN",
-      summary: `Verified ${packet.routes.length} route(s), ${packet.authProbes.length} auth probe(s), and ${packet.fuzzProbes.length} fuzz probe(s) with 0 blockers and ${totalWarns} warning(s).`,
+      summary: `Verified ${passedParts.join(", ")} with 0 blockers and ${totalWarns} warning(s).`,
       ledger,
     };
   }
 
   return {
     verdict: "PASS",
-    summary: `All ${packet.routes.length} route(s), ${(packet.moneyPaths ?? []).length} money path(s), ${packet.authProbes.length} auth probe(s), ${packet.fuzzProbes.length} fuzz probe(s), ${packet.idorProbes.length} IDOR probe(s), and anti-cheat/AST invariants passed.`,
+    summary: `Verified ${passedParts.join(", ")} and anti-cheat/AST invariants passed.`,
     ledger,
   };
 }
@@ -229,10 +242,14 @@ export function renderTriageSummary(packet: ProofPacket): string {
     signal3 = changedScreens.join(", ");
   }
 
+  const signal2Clean = packet.supplyChainSkipped
+    ? "NO — 0 anti-cheat, env-drift, SQL, or invariant violations (supply-chain check skipped)"
+    : "NO — 0 anti-cheat, supply-chain, env-drift, SQL, or invariant violations";
+
   const lines = [
     `\nSafe to Ship?  ${packet.verdict}`,
     `  1. Anything broken?         ${signal1}`,
-    `  2. Cheaty / risky changes?  ${cheatyFindings.length === 0 ? "NO — 0 anti-cheat, supply-chain, env-drift, SQL, or invariant violations" : `YES — ${cheatyFindings.length} finding(s): ${cheatyFindings.slice(0, 2).map((f) => f.title).join("; ")}`}`,
+    `  2. Cheaty / risky changes?  ${cheatyFindings.length === 0 ? signal2Clean : `YES — ${cheatyFindings.length} finding(s): ${cheatyFindings.slice(0, 2).map((f) => f.title).join("; ")}`}`,
     `  3. Visually changed screens ${signal3}`,
     `  4. Blind spots (0 hits)     ${blindSpots.length === 0 ? "NONE" : `${blindSpots.length} file(s): ${blindSpots.slice(0, 3).map((b) => b.path).join(", ")}`}`,
   ];

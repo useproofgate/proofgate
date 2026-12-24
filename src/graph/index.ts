@@ -28,7 +28,7 @@ function git(repoPath: string, args: string[]): string {
 function isLockOrGenerated(file: string): boolean {
   return (
     /(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum)$/.test(file) ||
-    /(^|\/)(dist|build|\.next)\//.test(file)
+    /(^|\/)(dist|build|\.next|proofgate-report|playwright-report|test-results)\//.test(file)
   );
 }
 
@@ -192,10 +192,56 @@ export function parseUnifiedDiffHunks(
   return { addedLinesByFile, findings };
 }
 
+function listUntrackedFiles(repoPath: string): string[] {
+  try {
+    const out = git(repoPath, ["ls-files", "--others", "--exclude-standard"]);
+    return out
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((f) => Boolean(f) && !isLockOrGenerated(f));
+  } catch {
+    return [];
+  }
+}
+
+function buildSyntheticDiffForUntracked(repoPath: string, untracked: string[]): string {
+  const chunks: string[] = [];
+  for (const rel of untracked) {
+    const abs = path.join(repoPath, rel);
+    try {
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > 512 * 1024) continue;
+      const raw = fs.readFileSync(abs);
+      // Skip binary files containing null bytes
+      if (raw.includes(0)) continue;
+      const text = raw.toString("utf8");
+      const lines = text.split("\n");
+      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      chunks.push(
+        `diff --git a/${rel} b/${rel}`,
+        "new file mode 100644",
+        "--- /dev/null",
+        `+++ b/${rel}`,
+        `@@ -0,0 +1,${lines.length} @@`,
+        ...lines.map((l) => `+${l}`)
+      );
+    } catch {
+      // ignore unreadable untracked file
+    }
+  }
+  return chunks.join("\n");
+}
+
 export function getRepoUnifiedDiff(repoPath: string, baseRef: string, headRef: string): string {
   const isWorktree = headRef.toUpperCase() === "WORKTREE";
   const diffRangeArgs = isWorktree ? [baseRef] : [`${baseRef}..${headRef}`];
-  return git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
+  const trackedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
+  if (!isWorktree) return trackedDiff;
+  const untracked = listUntrackedFiles(repoPath);
+  if (untracked.length === 0) return trackedDiff;
+  const synth = buildSyntheticDiffForUntracked(repoPath, untracked);
+  if (!synth) return trackedDiff;
+  return trackedDiff ? `${trackedDiff}\n${synth}` : synth;
 }
 
 /**
@@ -249,7 +295,28 @@ export function analyzeSemanticRepoDiff(
     });
   }
 
-  const unifiedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
+  const existingPaths = new Set(files.map((f) => f.path));
+  if (isWorktree) {
+    for (const rel of listUntrackedFiles(repoPath)) {
+      if (existingPaths.has(rel)) continue;
+      const abs = path.join(repoPath, rel);
+      try {
+        const stat = fs.statSync(abs);
+        if (!stat.isFile() || stat.size > 512 * 1024) continue;
+        const raw = fs.readFileSync(abs);
+        if (raw.includes(0)) continue;
+        const lines = raw.toString("utf8").split("\n");
+        const added = lines.length > 0 && lines[lines.length - 1] === "" ? lines.length - 1 : lines.length;
+        totalAdded += added;
+        files.push({ path: rel, added, removed: 0, status: "A" });
+        existingPaths.add(rel);
+      } catch {
+        // ignore unreadable untracked file
+      }
+    }
+  }
+
+  const unifiedDiff = getRepoUnifiedDiff(repoPath, baseRef, headRef);
   const basePolicy = loadTrustedBasePolicy(repoPath, baseRef, headRef, config);
   const effectiveConfig = basePolicy.trustedConfig;
   const { addedLinesByFile, findings } = parseUnifiedDiffHunks(unifiedDiff, files, effectiveConfig);

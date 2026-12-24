@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { buildTsSemanticGraph } from "../graph/tsGraph.js";
@@ -17,6 +18,7 @@ export interface InitResult {
   configWritten: boolean;
   workflowWritten: boolean;
   hookWritten: boolean;
+  hookActivated: boolean;
 }
 
 function fileExists(repoPath: string, rel: string): boolean {
@@ -107,6 +109,8 @@ export function renderStarterWorkflow(detection: InitRepoDetection): string {
   return `name: ProofGate PR Verification
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -122,13 +126,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Replace this URL with your Vercel/Cloudflare/Railway preview URL,
-      # or boot your app locally in a step right before ProofGate.
-      - name: Run ProofGate PR Proof-of-Work
+      # Replace this URL with your preview deploy URL, or boot your app locally in a step above.
+      - name: Run ProofGate Verification
         uses: jordanlumley/proofgate@v0.3
         with:
           url: \${{ vars.PROOFGATE_PREVIEW_URL || 'http://127.0.0.1:${detection.defaultPort}' }}
           base-url: \${{ vars.PROOFGATE_BASE_URL || '' }}
+          proofgate-token: \${{ secrets.PROOFGATE_TOKEN }}
           github-token: \${{ secrets.GITHUB_TOKEN }}
 `;
 }
@@ -150,7 +154,7 @@ if command -v proofgate >/dev/null 2>&1; then
   PG_BIN="proofgate"
 fi
 
-if curl -sf --max-time 2 "$TARGET_URL" >/dev/null 2>&1; then
+if curl -sS -o /dev/null --max-time 2 "$TARGET_URL" 2>/dev/null; then
   $PG_BIN check --base "$BASE_REF" --head HEAD --url "$TARGET_URL"
 else
   echo "[ProofGate] No local server listening at $TARGET_URL — running static/AST/anti-cheat/supply-chain checks (runtime checks UNVERIFIED)."
@@ -184,10 +188,33 @@ export function runInitWizard(
   }
 
   let hookWritten = false;
-  if (opts.installHook && (!fs.existsSync(hookPath) || opts.force)) {
-    fs.mkdirSync(hookDir, { recursive: true });
-    fs.writeFileSync(hookPath, renderPrePushHook(detection), { encoding: "utf8", mode: 0o755 });
-    hookWritten = true;
+  let hookActivated = false;
+  if (opts.installHook) {
+    if (!fs.existsSync(hookPath) || opts.force) {
+      fs.mkdirSync(hookDir, { recursive: true });
+      fs.writeFileSync(hookPath, renderPrePushHook(detection), { encoding: "utf8", mode: 0o755 });
+      hookWritten = true;
+    }
+    // Activate core.hooksPath automatically inside git repos when no custom hooksPath is configured
+    if (fs.existsSync(path.join(repoPath, ".git"))) {
+      try {
+        const existingHooksPath = execFileSync("git", ["-C", repoPath, "config", "--local", "--get", "core.hooksPath"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (!existingHooksPath || existingHooksPath === ".githooks") {
+          execFileSync("git", ["-C", repoPath, "config", "--local", "core.hooksPath", ".githooks"], { stdio: "ignore" });
+          hookActivated = true;
+        }
+      } catch {
+        try {
+          execFileSync("git", ["-C", repoPath, "config", "--local", "core.hooksPath", ".githooks"], { stdio: "ignore" });
+          hookActivated = true;
+        } catch {
+          // ignore non-writable git config
+        }
+      }
+    }
   }
 
   return {
@@ -198,5 +225,6 @@ export function runInitWizard(
     configWritten,
     workflowWritten,
     hookWritten,
+    hookActivated,
   };
 }

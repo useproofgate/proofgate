@@ -114,6 +114,26 @@ export async function uploadProofPacketToCloud(
       steps_total: m.steps.length,
       steps_passed: m.steps.filter((s) => s.passed).length,
     })),
+    mutations: packet.mutations
+      ? {
+          test_command: packet.mutations.testCommand,
+          mutants_generated: packet.mutations.mutantsGenerated,
+          mutants_killed: packet.mutations.mutantsKilled,
+          mutants_survived: packet.mutations.mutantsSurvived,
+          kill_rate_pct: packet.mutations.killRatePct,
+          passed: packet.mutations.passed,
+        }
+      : undefined,
+    migration_dry_runs: (packet.migrationDryRuns ?? []).map((m) => ({
+      file: m.file,
+      base_applied: m.baseApplied,
+      rows_seeded: m.rowsSeeded,
+      head_applied: m.headApplied,
+      backward_compat_passed: m.backwardCompatPassed,
+      passed: m.passed,
+      error: m.error ?? "",
+      duration_ms: m.durationMs,
+    })),
     routes: packet.routes.map((r) => ({
       route: r.route,
       source: r.source,
@@ -224,8 +244,30 @@ export async function uploadCanaryToCloud(
       verdict: canary.verdict,
       summary: canary.summary,
       duration_ms: canary.durationMs,
-      health_checks: canary.healthChecks,
-      routes: canary.routes,
+      tls_check: canary.tlsCheck
+        ? {
+            https_enforced: canary.tlsCheck.httpsEnforced,
+            hsts_present: canary.tlsCheck.hstsPresent,
+            note: canary.tlsCheck.note,
+          }
+        : undefined,
+      health_checks: canary.healthChecks.map((h) => ({
+        path: h.path,
+        status: h.status,
+        latency_ms: h.latencyMs,
+        passed: h.passed,
+        note: h.note,
+      })),
+      routes: canary.routes.map((r) => ({
+        url: r.url,
+        status: r.status,
+        latency_ms: r.latencyMs,
+        console_errors: r.consoleErrors,
+        page_errors: r.pageErrors,
+        failed_assets: r.failedAssets,
+        horizontal_overflow_px: r.horizontalOverflowPx,
+        passed: r.passed,
+      })),
     }),
   });
   if (!res.ok) {

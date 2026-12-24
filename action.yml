@@ -37,6 +37,14 @@ inputs:
     description: "Optional ProofGate Cloud upload token (pg_tok_...) for hosted Before/After diffs and main baselines"
     required: false
     default: ""
+  mutate:
+    description: "Run Differential Changed-Line Mutation Gate ('true' or 'false')"
+    required: false
+    default: "false"
+  pg-url:
+    description: "Optional Postgres DSN for live disposable-schema migration dry-run"
+    required: false
+    default: ""
   cloud-url:
     description: "ProofGate Cloud API URL (default: https://app.proofgate.dev)"
     required: false
@@ -77,6 +85,8 @@ runs:
         PG_ROUTES: ${{ inputs.routes }}
         PG_LOGIN_EMAIL: ${{ inputs.login-email }}
         PG_SECOND_LOGIN_EMAIL: ${{ inputs.second-login-email }}
+        PG_MUTATE: ${{ inputs.mutate }}
+        PG_DRY_RUN_URL: ${{ inputs.pg-url }}
         PG_OUT_DIR: ${{ inputs.out-dir }}
       run: |
         ARGS=(check --repo "$GITHUB_WORKSPACE" --base "$PG_BASE_REF" --head "$PG_HEAD_REF" --url "$PG_URL" --out "$GITHUB_WORKSPACE/$PG_OUT_DIR")
@@ -84,6 +94,9 @@ runs:
         if [ -n "$PG_ROUTES" ]; then ARGS+=(--routes "$PG_ROUTES"); fi
         if [ -n "$PG_LOGIN_EMAIL" ]; then ARGS+=(--login-email "$PG_LOGIN_EMAIL"); fi
         if [ -n "$PG_SECOND_LOGIN_EMAIL" ]; then ARGS+=(--second-login-email "$PG_SECOND_LOGIN_EMAIL"); fi
+        if [ "$PG_MUTATE" = "true" ]; then ARGS+=(--mutate); fi
+        if [ -n "$PG_DRY_RUN_URL" ]; then ARGS+=(--pg-url "$PG_DRY_RUN_URL"); fi
+        if [ -n "$PROOFGATE_TOKEN" ]; then ARGS+=(--upload); fi
         if [ -n "$GITHUB_TOKEN" ] && [ -n "${{ github.event.pull_request.number }}" ]; then
           ARGS+=(--post-pr-comment --artifact-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
         fi

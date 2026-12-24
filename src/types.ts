@@ -52,8 +52,10 @@ export interface MutationGateResult {
   mutantsGenerated: number;
   mutantsKilled: number;
   mutantsSurvived: number;
+  mutantsErrored?: number;
   killRatePct: number;
   passed: boolean;
+  skippedReason?: string;
   outcomes: MutantOutcome[];
 }
 
@@ -308,6 +310,7 @@ export interface ProofPacket {
   moneyPaths?: MoneyPathResult[];
   mutations?: MutationGateResult;
   migrationDryRuns?: MigrationDryRunResult[];
+  supplyChainSkipped?: boolean;
   routes: RouteVerification[];
   emittedSpecPath?: string;
 }

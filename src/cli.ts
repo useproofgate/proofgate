@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { fetchCloudInvariants, renderHostedThumbnailsMarkdown, uploadCanaryToCloud, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
 import { analyzeSemanticRepoDiff, getRepoUnifiedDiff, parseUnifiedDiffHunks } from "./graph/index.js";
@@ -42,6 +43,7 @@ interface CliOpts {
   skipBrowser: boolean;
   skipSupplyChain: boolean;
   mutate: boolean;
+  strict: boolean;
   testCommand?: string;
   pgUrl?: string;
   postPrComment: boolean;
@@ -103,8 +105,15 @@ Options (check):
   --test-cmd <cmd>             Explicit test command for --mutate (auto-detected if omitted)
   --pg-url <dsn>               Postgres DSN for live disposable-schema migration dry-run
   --upload                     Upload Proof Packet to ProofGate Cloud (uses PROOFGATE_TOKEN)
+  --strict                     Exit with code 3 when verdict is UNVERIFIED (0 runtime checks ran)
   --skip-browser               Run Anti-Cheat / AST / SQL / Pinned Invariants only
-  --skip-supply-chain          Skip live npm/PyPI/Go proxy slopsquatting check`);
+  --skip-supply-chain          Skip live npm/PyPI/Go proxy slopsquatting check
+
+Exit Codes:
+  0  PASS or WARN (or UNVERIFIED without --strict)
+  1  BLOCK (blocker finding, failed route/probe/money-path, surviving mutant, or failed PG dry-run)
+  2  CLI usage or runtime error
+  3  UNVERIFIED (only when --strict is set)`);
 }
 
 function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
@@ -122,6 +131,7 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     skipBrowser: false,
     skipSupplyChain: false,
     mutate: false,
+    strict: false,
     postPrComment: false,
     upload: false,
     format: "human",
@@ -152,6 +162,7 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--skip-browser") opts.skipBrowser = true;
     else if (a === "--skip-supply-chain") opts.skipSupplyChain = true;
     else if (a === "--mutate") opts.mutate = true;
+    else if (a === "--strict") opts.strict = true;
     else if (a === "--test-cmd") opts.testCommand = next();
     else if (a === "--pg-url") opts.pgUrl = next();
     else if (a === "--post-pr-comment") opts.postPrComment = true;
@@ -179,6 +190,8 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--help" || a === "-h") {
       printHelp();
       process.exit(0);
+    } else if (a.startsWith("-")) {
+      throw new Error(`Unknown flag "${a}". Run: proofgate --help`);
     }
   }
   return { cmd, opts };
@@ -223,11 +236,17 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     console.log(`  Config:          ${res.configPath} (${res.configWritten ? "created" : "kept existing — use --force to overwrite"})`);
     console.log(`  GitHub Action:   ${res.workflowPath} (${res.workflowWritten ? "created" : "kept existing — use --force to overwrite"})`);
     if (opts.installHook) {
-      console.log(`  Pre-push hook:   ${res.hookPath} (${res.hookWritten ? "installed — activate with: git config core.hooksPath .githooks" : "kept existing"})`);
+      const hookStatus = res.hookActivated
+        ? "installed & activated (git config core.hooksPath .githooks)"
+        : res.hookWritten
+        ? "installed — activate with: git config core.hooksPath .githooks"
+        : "kept existing";
+      console.log(`  Pre-push hook:   ${res.hookPath} (${hookStatus})`);
     }
     console.log(`\nAutonomous Agent Loop:`);
-    console.log(`  1. Add MCP server to Claude Code / Codex / Cursor:  proofgate mcp`);
-    console.log(`  2. Run pre-push check locally:                      proofgate check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
+    console.log(`  1. Register MCP server (Claude Code):  claude mcp add proofgate -- npx proofgate mcp`);
+    console.log(`  2. Run pre-push check locally:         proofgate check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
+    console.log(`  3. Deeper checks (optional):           proofgate check --head WORKTREE --mutate --pg-url "$DATABASE_URL"`);
     return null;
   }
 
@@ -371,20 +390,34 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     .filter((f) => f.status !== "D" && /\.sql$/i.test(f.path))
     .map((f) => f.path);
   let migrationDryRuns: ProofPacket["migrationDryRuns"] = [];
-  if (changedSqlFiles.length > 0 && (opts.pgUrl || process.env.PROOFGATE_DRY_RUN_DB_URL)) {
-    if (opts.format !== "agent-json") {
-      console.log(`Running Disposable Postgres Migration Dry-Run on ${changedSqlFiles.length} SQL file(s)...`);
-    }
-    const dryRun = runPostgresMigrationDryRun({
-      repoPath: opts.repo,
-      baseRef: opts.base,
-      headRef: opts.head,
-      changedSqlFiles,
-      pgUrl: opts.pgUrl,
-    });
-    migrationDryRuns = dryRun.results;
-    if (dryRun.findings.length > 0) {
-      diff.findings.push(...dryRun.findings);
+  const effectivePgUrl = opts.pgUrl || process.env.PROOFGATE_DRY_RUN_DB_URL;
+  if (effectivePgUrl) {
+    if (changedSqlFiles.length === 0) {
+      if (opts.format !== "agent-json") {
+        console.log(`  Postgres Dry-Run: skipped (0 changed .sql files in ${opts.base}..${opts.head})`);
+      }
+    } else {
+      if (opts.format !== "agent-json") {
+        console.log(`Running Disposable Postgres Migration Dry-Run on ${changedSqlFiles.length} SQL file(s)...`);
+      }
+      const dryRun = runPostgresMigrationDryRun({
+        repoPath: opts.repo,
+        baseRef: opts.base,
+        headRef: opts.head,
+        changedSqlFiles,
+        pgUrl: effectivePgUrl,
+      });
+      migrationDryRuns = dryRun.results;
+      if (dryRun.findings.length > 0) {
+        diff.findings.push(...dryRun.findings);
+      }
+      if (opts.format !== "agent-json") {
+        for (const r of dryRun.results) {
+          console.log(
+            `  Postgres Dry-Run [${r.passed ? "PASS" : "FAIL"}]: ${r.file} (seeded ${r.rowsSeeded} table(s), backward-compat: ${r.backwardCompatPassed ? "OK" : "FAILED"}${r.error ? ` — ${r.error}` : ""})`
+          );
+        }
+      }
     }
   }
 
@@ -403,6 +436,15 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     mutations = mutOut.result;
     if (mutOut.findings.length > 0) {
       diff.findings.push(...mutOut.findings);
+    }
+    if (opts.format !== "agent-json") {
+      if (mutations.mutantsGenerated === 0) {
+        console.log(`  Mutation Gate: 0 mutants generated (${mutations.skippedReason || "no mutable changed lines"})`);
+      } else {
+        console.log(
+          `  Mutation Gate [${mutations.passed ? "PASS" : "BLOCK"}]: ${mutations.mutantsKilled}/${mutations.mutantsGenerated} killed, ${mutations.mutantsSurvived} survived${mutations.mutantsErrored ? `, ${mutations.mutantsErrored} errored` : ""} (${mutations.killRatePct}%) via "${mutations.testCommand}"`
+        );
+      }
     }
   }
 
@@ -491,6 +533,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     moneyPaths,
     mutations,
     migrationDryRuns,
+    supplyChainSkipped: opts.skipSupplyChain,
     routes,
   };
   const { verdict, summary, ledger } = computeVerdict(partial);
@@ -515,7 +558,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   }
 
   let hostedSection = "";
-  if (opts.upload || token) {
+  if (opts.upload) {
     if (!token) {
       throw new Error("--upload requires --token or PROOFGATE_TOKEN");
     }
@@ -528,6 +571,9 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     });
     if (opts.format !== "agent-json") {
       console.log(`  Cloud Review URL:    ${uploaded.review_url} (verdict: ${uploaded.verdict})`);
+      if (uploaded.receipt_url) {
+        console.log(`  Shareable Receipt:   ${uploaded.receipt_url}`);
+      }
     }
     hostedSection = renderHostedThumbnailsMarkdown(uploaded);
     if (uploaded.verdict === "BLOCK") {
@@ -557,17 +603,26 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   return packet;
 }
 
-const isDirectRun =
-  process.argv[1] &&
-  (process.argv[1].endsWith("/cli.js") || process.argv[1].endsWith("/cli.ts"));
+function isDirectCliInvocation(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return entry.endsWith("/cli.js") || entry.endsWith("/cli.ts");
+  }
+}
 
-if (isDirectRun) {
+if (isDirectCliInvocation()) {
   if (process.argv[2] === "mcp") {
     startMcpStdioServer();
   } else {
+    const strictFlag = process.argv.includes("--strict");
     runProofGate(process.argv.slice(2))
       .then((packet) => {
-        process.exit(packet && packet.verdict === "BLOCK" ? 1 : 0);
+        if (packet && packet.verdict === "BLOCK") process.exit(1);
+        if (strictFlag && packet && packet.verdict === "UNVERIFIED") process.exit(3);
+        process.exit(0);
       })
       .catch((err) => {
         console.error("ProofGate error:", err instanceof Error ? err.message : err);

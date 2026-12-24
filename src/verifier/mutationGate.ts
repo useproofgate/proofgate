@@ -63,7 +63,7 @@ export function generateChangedLineMutants(
   fileRel: string,
   sourceText: string,
   addedLines: Set<number>,
-  maxPerFile = 4
+  maxPerFile = 6
 ): CodeMutant[] {
   if (isTestFilePath(fileRel) || addedLines.size === 0) return [];
   const mutants: CodeMutant[] = [];
@@ -92,7 +92,6 @@ export function generateChangedLineMutants(
               before: sourceText.slice(start, end),
               after: flip.replacement,
             });
-            return;
           }
         }
       }
@@ -100,24 +99,20 @@ export function generateChangedLineMutants(
       if (ts.isIfStatement(node) && !isInsideTypeOrImport(node)) {
         const cond = node.expression;
         const line = getLine(cond.getStart(sf));
-        if (addedLines.has(line)) {
+        if (addedLines.has(line) && !mutants.some((m) => m.line === line && m.operator === "negate-if-condition")) {
           const start = cond.getStart(sf);
           const end = cond.getEnd();
           const before = sourceText.slice(start, end);
-          // Avoid duplicating if we already mutated an inner operator on this exact line
-          if (!mutants.some((m) => m.line === line)) {
-            mutants.push({
-              id: `mut:${fileRel}:${line}:${mutants.length + 1}`,
-              file: fileRel,
-              line,
-              operator: "negate-if-condition",
-              start,
-              end,
-              before,
-              after: `!(${before})`,
-            });
-            return;
-          }
+          mutants.push({
+            id: `mut:${fileRel}:${line}:${mutants.length + 1}`,
+            file: fileRel,
+            line,
+            operator: "negate-if-condition",
+            start,
+            end,
+            before,
+            after: `!(${before})`,
+          });
         }
       }
 
@@ -126,7 +121,7 @@ export function generateChangedLineMutants(
         !isInsideTypeOrImport(node)
       ) {
         const line = getLine(node.getStart(sf));
-        if (addedLines.has(line) && !mutants.some((m) => m.line === line)) {
+        if (addedLines.has(line)) {
           const start = node.getStart(sf);
           const end = node.getEnd();
           const before = node.kind === ts.SyntaxKind.TrueKeyword ? "true" : "false";
@@ -140,7 +135,6 @@ export function generateChangedLineMutants(
             before,
             after: before === "true" ? "false" : "true",
           });
-          return;
         }
       }
 
@@ -225,7 +219,7 @@ export function detectProjectTestCommand(repoPath: string, explicit?: string): s
   return null;
 }
 
-function defaultRunTestCommand(repoPath: string, cmd: string, timeoutMs = 25_000): boolean {
+function defaultRunTestCommand(repoPath: string, cmd: string, timeoutMs = 25_000): "pass" | "fail" | "error" {
   const res = spawnSync(cmd, {
     cwd: repoPath,
     shell: true,
@@ -233,21 +227,22 @@ function defaultRunTestCommand(repoPath: string, cmd: string, timeoutMs = 25_000
     timeout: timeoutMs,
     env: { ...process.env, CI: "true" },
   });
-  return res.status === 0;
+  if (res.error || res.signal) return "error";
+  return res.status === 0 ? "pass" : "fail";
 }
 
 /**
  * Differential Changed-Line Mutation Gate.
- * Mutates only newly changed production lines, executes the project's test command,
- * always restores original source files in `finally`, and flags surviving mutants as
- * blocking "Test Theater / Reward Hacking" findings.
+ * Mutates only newly changed production lines (recursing into nested expressions),
+ * executes the project's test command, always restores original source files in `finally`,
+ * and flags surviving mutants as blocking "Test Theater / Reward Hacking" findings.
  */
 export function runChangedLineMutationGate(opts: {
   repoPath: string;
   addedLinesByFile: Map<string, Set<number>>;
   testCommand?: string;
   maxMutants?: number;
-  runTestFn?: (repoPath: string, cmd: string) => boolean;
+  runTestFn?: (repoPath: string, cmd: string) => boolean | "pass" | "fail" | "error";
 }): { result: MutationGateResult; findings: InvariantFinding[] } {
   const testCommand = detectProjectTestCommand(opts.repoPath, opts.testCommand);
   if (!testCommand) {
@@ -257,16 +252,23 @@ export function runChangedLineMutationGate(opts: {
         mutantsGenerated: 0,
         mutantsKilled: 0,
         mutantsSurvived: 0,
-        killRatePct: 100,
+        mutantsErrored: 0,
+        killRatePct: 0,
         passed: true,
+        skippedReason: "No test script detected (pass --test-cmd or set testCommand in proofgate.json)",
         outcomes: [],
       },
       findings: [],
     };
   }
 
-  const maxMutants = opts.maxMutants ?? 8;
-  const runTest = opts.runTestFn ?? defaultRunTestCommand;
+  const maxMutants = opts.maxMutants ?? 12;
+  const runTest = (r: string, c: string): "pass" | "fail" | "error" => {
+    if (!opts.runTestFn) return defaultRunTestCommand(r, c);
+    const out = opts.runTestFn(r, c);
+    if (typeof out === "boolean") return out ? "pass" : "fail";
+    return out;
+  };
 
   const allMutants: CodeMutant[] = [];
   for (const [fileRel, addedLines] of opts.addedLinesByFile.entries()) {
@@ -280,7 +282,7 @@ export function runChangedLineMutationGate(opts: {
     } catch {
       continue;
     }
-    const perFile = generateChangedLineMutants(fileRel, src, addedLines, Math.min(4, maxMutants - allMutants.length));
+    const perFile = generateChangedLineMutants(fileRel, src, addedLines, Math.min(6, maxMutants - allMutants.length));
     allMutants.push(...perFile);
   }
 
@@ -291,8 +293,10 @@ export function runChangedLineMutationGate(opts: {
         mutantsGenerated: 0,
         mutantsKilled: 0,
         mutantsSurvived: 0,
-        killRatePct: 100,
+        mutantsErrored: 0,
+        killRatePct: 0,
         passed: true,
+        skippedReason: "No mutable operators found on changed non-test lines",
         outcomes: [],
       },
       findings: [],
@@ -300,14 +304,15 @@ export function runChangedLineMutationGate(opts: {
   }
 
   // Verify baseline tests pass before mutating so broken baseline tests aren't misreported as killed mutants
-  const baselinePassed = runTest(opts.repoPath, testCommand);
-  if (!baselinePassed) {
+  const baselineOutcome = runTest(opts.repoPath, testCommand);
+  if (baselineOutcome !== "pass") {
     return {
       result: {
         testCommand,
         mutantsGenerated: allMutants.length,
         mutantsKilled: 0,
         mutantsSurvived: 0,
+        mutantsErrored: 0,
         killRatePct: 0,
         passed: false,
         outcomes: [],
@@ -319,7 +324,7 @@ export function runChangedLineMutationGate(opts: {
           category: "mutation",
           file: "(test suite)",
           title: "Mutation Gate: Baseline test suite failed before mutating",
-          detail: `Command "${testCommand}" exited non-zero on unmodified code. Fix failing tests first.`,
+          detail: `Command "${testCommand}" did not pass on unmodified code (${baselineOutcome}). Fix failing tests first.`,
         },
       ],
     };
@@ -329,6 +334,7 @@ export function runChangedLineMutationGate(opts: {
   const findings: InvariantFinding[] = [];
   let killed = 0;
   let survived = 0;
+  let errored = 0;
 
   for (const mut of allMutants) {
     const abs = path.join(opts.repoPath, mut.file);
@@ -339,12 +345,12 @@ export function runChangedLineMutationGate(opts: {
 
     try {
       fs.writeFileSync(abs, mutated, "utf8");
-      const testsStillPassed = runTest(opts.repoPath, testCommand);
-      if (testsStillPassed) {
+      const testOutcome = runTest(opts.repoPath, testCommand);
+      if (testOutcome === "pass") {
         status = "survived";
         survived++;
         findings.push({
-          id: `mutation:survived:${mut.file}:${mut.line}`,
+          id: `mutation:survived:${mut.file}:${mut.line}:${mut.id}`,
           severity: "blocker",
           category: "mutation",
           file: mut.file,
@@ -353,12 +359,16 @@ export function runChangedLineMutationGate(opts: {
           detail: `Changed logic at ${mut.file}:${mut.line} is not genuinely asserted by "${testCommand}". Strengthen tests so breaking this condition fails the suite.`,
           snippet: `${mut.before}  ==>  ${mut.after}`,
         });
+      } else if (testOutcome === "error") {
+        status = "error";
+        errored++;
       } else {
         status = "killed";
         killed++;
       }
     } catch {
       status = "error";
+      errored++;
     } finally {
       // ALWAYS restore original file byte-for-byte
       fs.writeFileSync(abs, original, "utf8");
@@ -376,15 +386,16 @@ export function runChangedLineMutationGate(opts: {
     });
   }
 
-  const total = outcomes.length;
-  const killRatePct = total > 0 ? Math.round((killed / total) * 1000) / 10 : 100;
+  const evaluated = killed + survived;
+  const killRatePct = evaluated > 0 ? Math.round((killed / evaluated) * 1000) / 10 : 0;
 
   return {
     result: {
       testCommand,
-      mutantsGenerated: total,
+      mutantsGenerated: outcomes.length,
       mutantsKilled: killed,
       mutantsSurvived: survived,
+      mutantsErrored: errored,
       killRatePct,
       passed: survived === 0,
       outcomes,

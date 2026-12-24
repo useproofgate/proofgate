@@ -159,7 +159,8 @@ export function runPostgresMigrationDryRun(opts: {
   for (const sqlFile of opts.changedSqlFiles) {
     const started = Date.now();
     const rand = Math.random().toString(36).slice(2, 8);
-    const schemaName = `pg_dryrun_${Date.now().toString(36)}_${rand}`;
+    // Postgres reserves the `pg_` prefix for system schemas — always use `proofgate_dryrun_*`
+    const schemaName = `proofgate_dryrun_${Date.now().toString(36)}_${rand}`;
     let baseApplied = false;
     let rowsSeeded = 0;
     let headApplied = false;

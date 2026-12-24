@@ -1,7 +1,8 @@
 {
   "name": "proofgate",
   "version": "0.3.0",
-  "description": "Deterministic PR Proof-of-Work Engine: verifies AI-generated changes in a real browser, checks AST/auth/fuzz/IDOR/SQL invariants, and outputs a visual Proof Packet.",
+  "license": "MIT",
+  "description": "Deterministic PR Proof-of-Work Engine: verifies AI-generated changes in a real browser, checks AST/auth/fuzz/IDOR/SQL/mutation invariants, and outputs a visual Proof Packet.",
   "type": "module",
   "bin": {
     "proofgate": "./dist/cli.js"
@@ -17,7 +18,8 @@
   "dependencies": {
     "pixelmatch": "^8.0.0",
     "playwright": "^1.52.0",
-    "pngjs": "^7.0.0"
+    "pngjs": "^7.0.0",
+    "typescript": "^5.8.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -25,7 +27,6 @@
     "@types/pngjs": "^6.0.5",
     "eslint": "^10.17.0",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.3",
     "typescript-eslint": "^8.77.0",
     "vitest": "^3.2.4"
   }
