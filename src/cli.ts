@@ -2,13 +2,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { analyzeSemanticRepoDiff } from "./graph/index.js";
+import { upsertGitHubPrComment } from "./github/comment.js";
+import { runInitWizard } from "./init/initWizard.js";
 import {
   probeCrossTenantIdor,
   probeMalformedInputs,
   probeUnauthenticatedApiRoutes,
 } from "./verifier/apiProber.js";
 import { verifyRoutesWithBrowserEngine } from "./verifier/browserEngine.js";
-import { computeVerdict, writeProofPacket } from "./reportGenerator.js";
+import { computeVerdict, renderMarkdownReport, writeProofPacket } from "./reportGenerator.js";
 import { emitPlaywrightSpec } from "./specEmitter.js";
 import type { ProofGateConfig, ProofPacket, RouteImpact } from "./types.js";
 
@@ -28,11 +30,49 @@ interface CliOpts {
   emitPlaywright?: string;
   stormThreshold?: number;
   skipBrowser: boolean;
+  postPrComment: boolean;
+  githubRepo?: string;
+  prNumber?: number;
+  artifactUrl?: string;
+  force: boolean;
+}
+
+function printHelp(): void {
+  console.log(`ProofGate — Deterministic PR Proof-of-Work Engine
+
+Commands:
+  proofgate init [--repo <path>] [--force]
+      Scan a repository and generate proofgate.json + .github/workflows/proofgate.yml
+
+  proofgate check --url http://127.0.0.1:4400 [options]
+      Verify changed routes, API auth/500-fuzz/IDOR boundaries, SQL migrations, and visual diffs
+
+Options (check):
+  --repo <path>                Git repository path (default: cwd)
+  --base <ref>                 Base git ref (default: HEAD~1)
+  --head <ref>                 Head git ref or WORKTREE (default: HEAD)
+  --url <url>                  Live head/preview URL to verify
+  --base-url <url>             Optional base URL for Before-vs-After pixel diffing
+  --routes <r1,r2>             Explicit routes to verify (otherwise traced via AST import graph)
+  --login-email <email>        Primary user email to sign in via login form
+  --login-url <path>           Login route path (default: /)
+  --second-login-email <email> Secondary user email for cross-tenant IDOR verification
+  --second-login-url <path>    Secondary login route path (default: /)
+  --storm-threshold <n>        Requests per 3s to flag as network storm (default: 10)
+  --config <path>              Path to proofgate.json
+  --out <dir>                  Output directory (default: ./proofgate-report)
+  --emit-playwright <path>     Export verified flows as a portable Playwright .spec.ts file
+  --post-pr-comment            Post or update a sticky GitHub PR comment (uses GITHUB_TOKEN)
+  --github-repo <owner/repo>   GitHub repository (defaults to GITHUB_REPOSITORY)
+  --pr-number <n>              GitHub PR number (auto-detected from GITHUB_EVENT_PATH)
+  --artifact-url <url>         Link to Proof Packet artifact in the PR comment
+  --skip-browser               Run AST/SQL/static invariants only`);
 }
 
 function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
-  const cmd = argv[0] && !argv[0].startsWith("-") ? argv[0] : "check";
-  const start = argv[0] === cmd ? 1 : 0;
+  const first = argv[0];
+  const cmd = first && !first.startsWith("-") ? first : "check";
+  const start = first === cmd ? 1 : 0;
   const opts: CliOpts = {
     repo: process.cwd(),
     base: "HEAD~1",
@@ -41,6 +81,8 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     out: path.join(process.cwd(), "proofgate-report"),
     routes: [],
     skipBrowser: false,
+    postPrComment: false,
+    force: false,
   };
 
   for (let i = start; i < argv.length; i++) {
@@ -61,28 +103,13 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--config") opts.configPath = path.resolve(next());
     else if (a === "--emit-playwright") opts.emitPlaywright = path.resolve(next());
     else if (a === "--skip-browser") opts.skipBrowser = true;
+    else if (a === "--post-pr-comment") opts.postPrComment = true;
+    else if (a === "--github-repo") opts.githubRepo = next();
+    else if (a === "--pr-number") opts.prNumber = Number(next()) || undefined;
+    else if (a === "--artifact-url") opts.artifactUrl = next();
+    else if (a === "--force") opts.force = true;
     else if (a === "--help" || a === "-h") {
-      console.log(`ProofGate — Deterministic PR Proof-of-Work Engine
-
-Usage:
-  proofgate check --url http://127.0.0.1:4400 [options]
-
-Options:
-  --repo <path>                Git repository path (default: cwd)
-  --base <ref>                 Base git ref (default: HEAD~1)
-  --head <ref>                 Head git ref or WORKTREE (default: HEAD)
-  --url <url>                  Live head/preview URL to verify
-  --base-url <url>             Optional base URL for Before-vs-After pixel diffing
-  --routes <r1,r2>             Explicit routes to verify (otherwise traced via AST import graph)
-  --login-email <email>        Primary user email to sign in via login form
-  --login-url <path>           Login route path (default: /)
-  --second-login-email <email> Secondary user email for cross-tenant IDOR verification
-  --second-login-url <path>    Secondary login route path (default: /)
-  --storm-threshold <n>        Requests per 3s to flag as network storm (default: 10)
-  --config <path>              Path to proofgate.json
-  --out <dir>                  Output directory (default: ./proofgate-report)
-  --emit-playwright <path>     Export verified flows as a portable Playwright .spec.ts file
-  --skip-browser               Run AST/static invariants only`);
+      printHelp();
       process.exit(0);
     }
   }
@@ -97,11 +124,40 @@ function loadConfig(repoPath: string, explicitPath?: string): ProofGateConfig {
   return {};
 }
 
-export async function runProofGate(argv: string[]): Promise<ProofPacket> {
+function detectPrNumberFromEnv(): number | undefined {
+  const eventPath = process.env.GITHUB_EVENT_PATH;
+  if (!eventPath || !fs.existsSync(eventPath)) return undefined;
+  try {
+    const evt = JSON.parse(fs.readFileSync(eventPath, "utf8")) as {
+      pull_request?: { number?: number };
+      number?: number;
+    };
+    return evt.pull_request?.number ?? evt.number;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function runProofGate(argv: string[]): Promise<ProofPacket | null> {
   const startedAt = Date.now();
   const { cmd, opts } = parseArgs(argv);
+
+  if (cmd === "init") {
+    const res = runInitWizard(opts.repo, { force: opts.force });
+    console.log(`ProofGate initialized for ${opts.repo}`);
+    console.log(`  Detected stack:  ${res.detection.stack.join(", ")}`);
+    console.log(`  Detected routes: ${res.detection.detectedRoutes.join(", ")}`);
+    console.log(`  Config:          ${res.configPath} (${res.configWritten ? "created" : "kept existing — use --force to overwrite"})`);
+    console.log(`  GitHub Action:   ${res.workflowPath} (${res.workflowWritten ? "created" : "kept existing — use --force to overwrite"})`);
+    console.log(`\nNext 2 steps:`);
+    console.log(`  1. Run locally against your dev server:`);
+    console.log(`     proofgate check --url http://127.0.0.1:${res.detection.defaultPort} --base HEAD~1 --head HEAD`);
+    console.log(`  2. Commit proofgate.json + .github/workflows/proofgate.yml and open a PR.`);
+    return null;
+  }
+
   if (cmd !== "check") {
-    throw new Error(`Unknown command "${cmd}". Run: proofgate check --help`);
+    throw new Error(`Unknown command "${cmd}". Run: proofgate --help`);
   }
 
   const config = loadConfig(opts.repo, opts.configPath);
@@ -127,7 +183,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket> {
   console.log(`Building AST Semantic Change Graph (${opts.base}..${opts.head}) in ${opts.repo}...`);
   const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, config);
   console.log(
-    `  ${diff.files.length} files (+${diff.totalAdded}/-${diff.totalRemoved}), ${diff.findings.length} AST/static finding(s), ${diff.changedApiRoutes.length} API route(s), ${diff.routeImpacts.length} AST-traced UI route(s)`
+    `  ${diff.files.length} files (+${diff.totalAdded}/-${diff.totalRemoved}), ${diff.findings.length} AST/SQL finding(s), ${diff.changedApiRoutes.length} API route(s), ${diff.routeImpacts.length} AST-traced UI route(s)`
   );
 
   const routeTargets: RouteImpact[] = [];
@@ -216,6 +272,25 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket> {
     console.log(`  Playwright Spec:     ${packet.emittedSpecPath}`);
   }
 
+  if (opts.postPrComment) {
+    const token = process.env.GITHUB_TOKEN;
+    const repository = opts.githubRepo || process.env.GITHUB_REPOSITORY;
+    const prNumber = opts.prNumber || detectPrNumberFromEnv();
+    if (!token || !repository || !prNumber) {
+      throw new Error(
+        "--post-pr-comment requires GITHUB_TOKEN, --github-repo (or GITHUB_REPOSITORY), and --pr-number (or GITHUB_EVENT_PATH)"
+      );
+    }
+    const res = await upsertGitHubPrComment({
+      repository,
+      prNumber,
+      token,
+      markdownBody: renderMarkdownReport(packet),
+      artifactUrl: opts.artifactUrl,
+    });
+    console.log(`  GitHub PR comment:   ${res.action} (#${res.commentId}) ${res.htmlUrl}`);
+  }
+
   return packet;
 }
 
@@ -226,7 +301,7 @@ const isDirectRun =
 if (isDirectRun) {
   runProofGate(process.argv.slice(2))
     .then((packet) => {
-      process.exit(packet.verdict === "BLOCK" ? 1 : 0);
+      process.exit(packet && packet.verdict === "BLOCK" ? 1 : 0);
     })
     .catch((err) => {
       console.error("ProofGate error:", err instanceof Error ? err.message : err);

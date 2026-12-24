@@ -1,0 +1,163 @@
+import fs from "node:fs";
+import path from "node:path";
+import { buildTsSemanticGraph } from "../graph/tsGraph.js";
+
+export interface InitRepoDetection {
+  stack: string[];
+  detectedRoutes: string[];
+  hasGoApi: boolean;
+  defaultPort: number;
+}
+
+export interface InitResult {
+  detection: InitRepoDetection;
+  configPath: string;
+  workflowPath: string;
+  configWritten: boolean;
+  workflowWritten: boolean;
+}
+
+function fileExists(repoPath: string, rel: string): boolean {
+  return fs.existsSync(path.join(repoPath, rel));
+}
+
+function readPkgDeps(pkgPath: string): Record<string, string> {
+  if (!fs.existsSync(pkgPath)) return {};
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    return { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  } catch {
+    return {};
+  }
+}
+
+export function detectRepoStack(repoPath: string): InitRepoDetection {
+  const stack: string[] = [];
+  let defaultPort = 3000;
+
+  const rootDeps = readPkgDeps(path.join(repoPath, "package.json"));
+  const webDeps = readPkgDeps(path.join(repoPath, "web/package.json"));
+  const allDeps = { ...rootDeps, ...webDeps };
+
+  if (allDeps.next) {
+    stack.push("Next.js");
+    defaultPort = 3000;
+  } else if (allDeps.vite || allDeps.react) {
+    stack.push("React / Vite");
+    defaultPort = 5173;
+  }
+  if (allDeps["@tanstack/react-router"]) stack.push("TanStack Router");
+  if (allDeps.express || allDeps.hono || allDeps.fastify) stack.push("Node API");
+
+  const hasGoApi =
+    fileExists(repoPath, "go.mod") ||
+    fileExists(repoPath, "api/go.mod");
+  if (hasGoApi) {
+    stack.push("Go API");
+    defaultPort = 8080;
+  }
+
+  // Discover sample routes by scanning existing screen/page files through the AST graph
+  const candidateFiles: string[] = [];
+  for (const dir of ["web/src/screens", "src/screens", "app", "src/app", "pages", "src/pages"]) {
+    const abs = path.join(repoPath, dir);
+    if (!fs.existsSync(abs)) continue;
+    try {
+      for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+        if (entry.isFile() && /\.(tsx|jsx|ts|js)$/.test(entry.name)) {
+          candidateFiles.push(`${dir}/${entry.name}`);
+        } else if (entry.isDirectory()) {
+          const page = path.join(abs, entry.name, "page.tsx");
+          if (fs.existsSync(page)) candidateFiles.push(`${dir}/${entry.name}/page.tsx`);
+        }
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  }
+
+  const graph = buildTsSemanticGraph(repoPath, candidateFiles, new Map(), false);
+  const detectedRoutes = Array.from(new Set(graph.routeImpacts.map((r) => r.route))).slice(0, 6);
+  if (detectedRoutes.length === 0) detectedRoutes.push("/");
+
+  return {
+    stack: stack.length > 0 ? stack : ["Web App"],
+    detectedRoutes,
+    hasGoApi,
+    defaultPort,
+  };
+}
+
+export function renderStarterConfig(detection: InitRepoDetection): string {
+  const cfg = {
+    routes: detection.detectedRoutes,
+    maxPrLines: 800,
+    stormThreshold: 10,
+    allowHttpErrors: [{ status: 401, pathContains: "/api/v1/me" }],
+  };
+  return JSON.stringify(cfg, null, 2) + "\n";
+}
+
+export function renderStarterWorkflow(detection: InitRepoDetection): string {
+  return `name: ProofGate PR Verification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  proofgate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Replace this URL with your Vercel/Cloudflare/Railway preview URL,
+      # or boot your app locally in a step right before ProofGate.
+      - name: Run ProofGate PR Proof-of-Work
+        uses: jordanlumley/proofgate@v0.3
+        with:
+          url: \${{ vars.PROOFGATE_PREVIEW_URL || 'http://127.0.0.1:${detection.defaultPort}' }}
+          base-url: \${{ vars.PROOFGATE_BASE_URL || '' }}
+          github-token: \${{ secrets.GITHUB_TOKEN }}
+`;
+}
+
+export function runInitWizard(
+  repoPath: string,
+  opts: { force?: boolean } = {}
+): InitResult {
+  const detection = detectRepoStack(repoPath);
+  const configPath = path.join(repoPath, "proofgate.json");
+  const workflowDir = path.join(repoPath, ".github", "workflows");
+  const workflowPath = path.join(workflowDir, "proofgate.yml");
+
+  let configWritten = false;
+  if (!fs.existsSync(configPath) || opts.force) {
+    fs.writeFileSync(configPath, renderStarterConfig(detection), "utf8");
+    configWritten = true;
+  }
+
+  let workflowWritten = false;
+  if (!fs.existsSync(workflowPath) || opts.force) {
+    fs.mkdirSync(workflowDir, { recursive: true });
+    fs.writeFileSync(workflowPath, renderStarterWorkflow(detection), "utf8");
+    workflowWritten = true;
+  }
+
+  return {
+    detection,
+    configPath,
+    workflowPath,
+    configWritten,
+    workflowWritten,
+  };
+}

@@ -9,6 +9,7 @@ import type {
   ProofGateConfig,
 } from "../types.js";
 import { isPublicApiPath, parseGoRouterSource } from "./goRouter.js";
+import { analyzeSqlMigrationSafety } from "./sqlMigration.js";
 import { buildTsSemanticGraph, isTestFilePath } from "./tsGraph.js";
 
 function git(repoPath: string, args: string[]): string {
@@ -257,7 +258,7 @@ export function analyzeSemanticRepoDiff(
     const addedLines = addedLinesByFile.get(fileRel);
     if (!addedLines || addedLines.size === 0) continue;
 
-    let sourceText = "";
+    let sourceText: string;
     try {
       sourceText = isWorktree
         ? fs.readFileSync(path.join(repoPath, fileRel), "utf8")
@@ -295,6 +296,23 @@ export function analyzeSemanticRepoDiff(
         });
       }
     }
+  }
+
+  // 3. SQL & database migration safety checks on added migration lines
+  for (const fileRel of changedFilePaths) {
+    if (!/\.sql$/i.test(fileRel) || isTestFilePath(fileRel)) continue;
+    const addedLines = addedLinesByFile.get(fileRel);
+    if (!addedLines || addedLines.size === 0) continue;
+
+    let sourceText: string;
+    try {
+      sourceText = isWorktree
+        ? fs.readFileSync(path.join(repoPath, fileRel), "utf8")
+        : git(repoPath, ["show", `${headRef}:${fileRel}`]);
+    } catch {
+      continue;
+    }
+    findings.push(...analyzeSqlMigrationSafety(fileRel, sourceText, addedLines));
   }
 
   // Deduplicate findings by id

@@ -1,16 +1,17 @@
 {
   "name": "proofgate",
-  "version": "0.1.0",
-  "description": "Deterministic PR Proof-of-Work CLI: verifies AI-generated changes in a real browser, checks auth/code invariants, and outputs a visual Proof Packet.",
+  "version": "0.3.0",
+  "description": "Deterministic PR Proof-of-Work Engine: verifies AI-generated changes in a real browser, checks AST/auth/fuzz/IDOR/SQL invariants, and outputs a visual Proof Packet.",
   "type": "module",
   "bin": {
     "proofgate": "./dist/cli.js"
   },
   "scripts": {
     "build": "tsc",
+    "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:adversarial": "tsx src/adversarialHarness.ts",
+    "test:adversarial": "node dist/adversarialHarness.js",
     "check": "tsx src/cli.ts"
   },
   "dependencies": {
@@ -19,10 +20,13 @@
     "pngjs": "^7.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^22.15.0",
     "@types/pngjs": "^6.0.5",
+    "eslint": "^10.17.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^3.2.4"
   }
 }

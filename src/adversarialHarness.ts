@@ -264,6 +264,7 @@ async function main() {
       "--base-url", baseSrv.url,
       "--out", path.join(outDir, "buggy"),
     ]);
+    if (!buggyPacket) throw new Error("Expected ProofPacket from check command");
 
     const checks = {
       astTracedLeafToBilling: buggyPacket.diff.routeImpacts.some(
@@ -309,6 +310,7 @@ async function main() {
       "--base-url", baseSrv.url,
       "--out", path.join(outDir, "fixed"),
     ]);
+    if (!fixedPacket) throw new Error("Expected ProofPacket from fixed check command");
 
     if (fixedPacket.verdict === "BLOCK") {
       throw new Error(`Expected fixed PR not to BLOCK, got: ${fixedPacket.summary}`);

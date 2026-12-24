@@ -354,46 +354,58 @@ export function renderHtmlReport(packet: ProofPacket): string {
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>ProofGate Packet — ${escHtml(packet.diff.branchName)} (${escHtml(packet.verdict)})</title>
 <style>
-  body { margin:0; font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif; background:#FAF9F7; color:#141413; line-height:1.5; }
+  :root {
+    --bg: #FAF9F7; --surface: #FFFFFF; --surface-2: #F4F2EE; --border: rgba(24,24,27,.1);
+    --border-soft: rgba(24,24,27,.07); --text: #141413; --muted: #575550; --subtle: #8A867E;
+    --accent: #0F6A4A; --btn-active-bg: #141413; --btn-active-fg: #FFFFFF;
+  }
+  [data-theme="dark"] {
+    --bg: #0E1013; --surface: #15171C; --surface-2: #1C1F26; --border: rgba(255,255,255,.1);
+    --border-soft: rgba(255,255,255,.06); --text: #F2F0EC; --muted: #B4B0A8; --subtle: #7C7870;
+    --accent: #22C55E; --btn-active-bg: #F2F0EC; --btn-active-fg: #0E1013;
+  }
+  body { margin:0; font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
   .wrap { max-width:1180px; margin:0 auto; padding:28px 24px 64px; }
   .mono, code { font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace; }
-  .hero { background:#fff; border:1px solid rgba(24,24,27,.1); border-radius:18px; padding:22px 24px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:16px; align-items:center; margin-bottom:22px; }
+  .hero { background:var(--surface); border:1px solid var(--border); border-radius:18px; padding:22px 24px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:16px; align-items:center; margin-bottom:22px; }
+  .hero-right { display:flex; align-items:center; gap:10px; }
+  .theme-btn { font-size:12px; border:1px solid var(--border); background:var(--surface-2); color:var(--text); padding:6px 12px; border-radius:999px; cursor:pointer; }
   .verdict { font-size:13px; font-weight:700; padding:6px 14px; border-radius:999px; color:${verdictColor}; background:${verdictBg}; letter-spacing:.04em; }
-  .meta { font-size:12.5px; color:#575550; margin-top:6px; }
+  .meta { font-size:12.5px; color:var(--muted); margin-top:6px; }
   h2 { font-size:16px; margin:26px 0 12px; letter-spacing:-0.015em; }
-  .card { background:#fff; border:1px solid rgba(24,24,27,.1); border-radius:16px; overflow:hidden; margin-bottom:18px; }
-  .card-head { padding:14px 18px; border-bottom:1px solid rgba(24,24,27,.08); display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:16px; overflow:hidden; margin-bottom:18px; }
+  .card-head { padding:14px 18px; border-bottom:1px solid var(--border-soft); display:flex; justify-content:space-between; align-items:center; gap:12px; }
   .route-title { font-size:14px; font-weight:700; }
-  .pill { font-size:11px; background:#F4F2EE; color:#575550; padding:2px 8px; border-radius:999px; margin-left:6px; }
-  .err-pill { background:rgba(185,28,28,.1); color:#B91C1C; }
+  .pill { font-size:11px; background:var(--surface-2); color:var(--muted); padding:2px 8px; border-radius:999px; margin-left:6px; }
+  .err-pill { background:rgba(185,28,28,.12); color:#DC2626; }
   .badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; }
-  .badge.ok { background:rgba(21,128,61,.11); color:#15803D; }
-  .badge.err { background:rgba(185,28,28,.11); color:#B91C1C; }
-  .chain-strip { background:#FAF9F7; color:#575550; padding:8px 18px; font-size:11.5px; border-bottom:1px solid rgba(24,24,27,.06); }
-  .chain-strip code { font-size:11px; color:#141413; }
-  .ok-strip { background:rgba(21,128,61,.07); color:#15803D; padding:10px 18px; font-size:12.5px; font-weight:500; border-bottom:1px solid rgba(24,24,27,.06); }
-  .issue-box { background:rgba(185,28,28,.08); color:#B91C1C; padding:12px 18px; font-size:12px; font-family:"JetBrains Mono",monospace; border-bottom:1px solid rgba(185,28,28,.18); }
+  .badge.ok { background:rgba(21,128,61,.14); color:#16A34A; }
+  .badge.err { background:rgba(185,28,28,.14); color:#DC2626; }
+  .chain-strip { background:var(--surface-2); color:var(--muted); padding:8px 18px; font-size:11.5px; border-bottom:1px solid var(--border-soft); }
+  .chain-strip code { font-size:11px; color:var(--text); }
+  .ok-strip { background:rgba(21,128,61,.09); color:#16A34A; padding:10px 18px; font-size:12.5px; font-weight:500; border-bottom:1px solid var(--border-soft); }
+  .issue-box { background:rgba(185,28,28,.09); color:#DC2626; padding:12px 18px; font-size:12px; font-family:"JetBrains Mono",monospace; border-bottom:1px solid rgba(185,28,28,.2); }
   .shots { display:grid; grid-template-columns:minmax(0,2.2fr) minmax(0,1fr); gap:16px; padding:18px; align-items:start; }
   figure { margin:0; }
-  figcaption { font-size:11.5px; color:#575550; margin-bottom:6px; }
+  figcaption { font-size:11.5px; color:var(--muted); margin-bottom:6px; }
   .fig-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
   .diff-tabs { display:inline-flex; gap:4px; }
-  .dtab { font-size:11px; border:1px solid rgba(24,24,27,.14); background:#fff; color:#575550; padding:2px 8px; border-radius:6px; cursor:pointer; }
-  .dtab.active { background:#141413; color:#fff; border-color:#141413; }
-  .warn-txt { color:#B45309; }
-  .ok-txt { color:#15803D; }
-  img { width:100%; border-radius:10px; border:1px solid rgba(24,24,27,.12); display:block; }
-  .finding { padding:12px 16px; border-bottom:1px solid rgba(24,24,27,.08); font-size:13px; }
+  .dtab { font-size:11px; border:1px solid var(--border); background:var(--surface); color:var(--muted); padding:2px 8px; border-radius:6px; cursor:pointer; }
+  .dtab.active { background:var(--btn-active-bg); color:var(--btn-active-fg); border-color:var(--btn-active-bg); }
+  .warn-txt { color:#D97706; }
+  .ok-txt { color:#16A34A; }
+  img { width:100%; border-radius:10px; border:1px solid var(--border); display:block; }
+  .finding { padding:12px 16px; border-bottom:1px solid var(--border-soft); font-size:13px; }
   .finding:last-child { border-bottom:none; }
-  .finding.blocker { border-left:4px solid #B91C1C; background:rgba(185,28,28,.04); }
-  .finding.warning { border-left:4px solid #B45309; background:rgba(180,83,9,.04); }
+  .finding.blocker { border-left:4px solid #DC2626; background:rgba(185,28,28,.05); }
+  .finding.warning { border-left:4px solid #D97706; background:rgba(180,83,9,.05); }
   .finding-top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-  .finding-detail { font-size:12px; color:#575550; margin-top:3px; }
-  pre { background:#15171C; color:#EAE8E3; padding:10px 12px; border-radius:8px; font-size:11.5px; overflow-x:auto; margin:8px 0 0; }
+  .finding-detail { font-size:12px; color:var(--muted); margin-top:3px; }
+  pre { background:#111318; color:#EAE8E3; padding:10px 12px; border-radius:8px; font-size:11.5px; overflow-x:auto; margin:8px 0 0; }
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
-  th, td { text-align:left; padding:10px 16px; border-bottom:1px solid rgba(24,24,27,.08); vertical-align:top; }
-  th { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:#8A867E; background:#FAF9F7; }
-  .muted { padding:14px 18px; font-size:12.5px; color:#8A867E; }
+  th, td { text-align:left; padding:10px 16px; border-bottom:1px solid var(--border-soft); vertical-align:top; }
+  th { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--subtle); background:var(--surface-2); }
+  .muted { padding:14px 18px; font-size:12.5px; color:var(--subtle); }
   @media (max-width:860px) { .shots { grid-template-columns:1fr; } }
 </style>
 </head>
@@ -409,7 +421,10 @@ export function renderHtmlReport(packet: ProofPacket): string {
           · Verified in ${(packet.durationMs / 1000).toFixed(1)}s
         </div>
       </div>
-      <div class="verdict">${escHtml(packet.verdict)}</div>
+      <div class="hero-right">
+        <button id="pg-theme-toggle" type="button" class="theme-btn">Dark</button>
+        <div class="verdict">${escHtml(packet.verdict)}</div>
+      </div>
     </header>
 
     <h2>1. Live Browser Proof (AST Impact Graph · Before/After Visual Diff · Network Storms)</h2>
@@ -418,10 +433,23 @@ export function renderHtmlReport(packet: ProofPacket): string {
     <h2>2. Live API Boundary Proofs (Auth · 500-Panic Fuzz · Cross-Tenant IDOR)</h2>
     <div class="card">${probesHtml}</div>
 
-    <h2>3. AST &amp; Deterministic Static Invariants</h2>
+    <h2>3. AST, SQL Migration &amp; Deterministic Static Invariants</h2>
     <div class="card">${findingsHtml}</div>
   </div>
   <script>
+    const themeBtn = document.getElementById('pg-theme-toggle');
+    const applyTheme = (t) => {
+      document.documentElement.setAttribute('data-theme', t);
+      if (themeBtn) themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark';
+    };
+    try { applyTheme(localStorage.getItem('proofgate-theme') || 'light'); } catch { applyTheme('light'); }
+    if (themeBtn) {
+      themeBtn.addEventListener('click', () => {
+        const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
+        try { localStorage.setItem('proofgate-theme', next); } catch {}
+      });
+    }
     document.querySelectorAll('.diff-tabs').forEach(group => {
       const img = document.getElementById(group.dataset.target);
       if (!img) return;

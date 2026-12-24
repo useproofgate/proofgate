@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseGoRouterSource } from "./graph/goRouter.js";
+import { analyzeSqlMigrationSafety } from "./graph/sqlMigration.js";
 import { buildTsSemanticGraph } from "./graph/tsGraph.js";
 import { parseUnifiedDiffHunks } from "./graph/index.js";
+import { STICKY_MARKER, upsertGitHubPrComment } from "./github/comment.js";
+import { runInitWizard } from "./init/initWizard.js";
 import { computeVerdict, renderHtmlReport, renderMarkdownReport } from "./reportGenerator.js";
 import { emitPlaywrightSpec } from "./specEmitter.js";
 import type { DiffFileStat, ProofPacket } from "./types.js";
@@ -208,5 +211,115 @@ describe("reportGenerator & specEmitter", () => {
     const spec = fs.readFileSync(tmpFile, "utf8");
     expect(spec).toContain("res_0_post__api_v1_models");
     fs.unlinkSync(tmpFile);
+  });
+});
+
+describe("analyzeSqlMigrationSafety", () => {
+  it("blocks destructive UP statements, warns on NOT NULL without DEFAULT and non-concurrent indexes, and ignores DOWN migrations", () => {
+    const sql = [
+      "-- +goose Up",
+      "ALTER TABLE users DROP COLUMN legacy_token;",
+      "ALTER TABLE users ADD COLUMN org_role TEXT NOT NULL;",
+      "CREATE INDEX idx_users_email ON users(email);",
+      "ALTER TABLE users DROP COLUMN old_flag; -- proofgate:allow-destructive",
+      "-- +goose Down",
+      "DROP TABLE users;",
+    ].join("\n");
+
+    const allLines = new Set([1, 2, 3, 4, 5, 6, 7]);
+    const findings = analyzeSqlMigrationSafety("api/migrations/00004_changes.sql", sql, allLines);
+
+    expect(findings.filter((f) => f.severity === "blocker")).toHaveLength(1);
+    expect(findings.find((f) => f.severity === "blocker")?.line).toBe(2);
+    expect(findings.filter((f) => f.severity === "warning")).toHaveLength(2);
+    // Line 5 (allow-destructive) and Line 7 (Down migration) must NOT trigger
+    expect(findings.some((f) => f.line === 5 || f.line === 7)).toBe(false);
+  });
+});
+
+describe("upsertGitHubPrComment", () => {
+  it("creates a sticky comment on first run and updates the exact same comment on subsequent pushes", async () => {
+    const stored: Array<{ id: number; body: string; html_url: string }> = [];
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || "GET").toUpperCase();
+      if (method === "GET" && url.includes("/issues/42/comments")) {
+        return new Response(JSON.stringify(stored), { status: 200 });
+      }
+      if (method === "POST" && url.endsWith("/issues/42/comments")) {
+        const parsed = JSON.parse(String(init?.body)) as { body: string };
+        const created = { id: 9001, body: parsed.body, html_url: "https://github.com/acme/app/pull/42#issuecomment-9001" };
+        stored.push(created);
+        return new Response(JSON.stringify(created), { status: 201 });
+      }
+      if (method === "PATCH" && url.endsWith("/issues/comments/9001")) {
+        const parsed = JSON.parse(String(init?.body)) as { body: string };
+        stored[0].body = parsed.body;
+        return new Response(JSON.stringify(stored[0]), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch as unknown as typeof fetch;
+    try {
+      const first = await upsertGitHubPrComment({
+        repository: "acme/app",
+        prNumber: 42,
+        token: "ghs_test",
+        markdownBody: "# Verdict: BLOCK",
+        artifactUrl: "https://github.com/acme/app/actions/runs/1",
+      });
+      expect(first.action).toBe("created");
+      expect(first.commentId).toBe(9001);
+      expect(stored[0].body).toContain(STICKY_MARKER);
+      expect(stored[0].body).toContain("Download Visual Proof Packet");
+
+      const second = await upsertGitHubPrComment({
+        repository: "acme/app",
+        prNumber: 42,
+        token: "ghs_test",
+        markdownBody: "# Verdict: PASS",
+      });
+      expect(second.action).toBe("updated");
+      expect(second.commentId).toBe(9001);
+      expect(stored).toHaveLength(1);
+      expect(stored[0].body).toContain("# Verdict: PASS");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("runInitWizard", () => {
+  it("detects stack and routes, writes proofgate.json + GitHub Action workflow, and preserves existing files unless --force", () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "proofgate-init-"));
+    try {
+      fs.mkdirSync(path.join(tmpRepo, "web/src/screens"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, "go.mod"), "module example.com/app\n");
+      fs.writeFileSync(
+        path.join(tmpRepo, "web/package.json"),
+        JSON.stringify({ dependencies: { react: "^19.0.0", "@tanstack/react-router": "^1.0.0" } })
+      );
+      fs.writeFileSync(path.join(tmpRepo, "web/src/screens/BillingScreen.tsx"), "export function BillingScreen() { return <div />; }\n");
+
+      const first = runInitWizard(tmpRepo);
+      expect(first.detection.stack).toContain("Go API");
+      expect(first.detection.stack).toContain("React / Vite");
+      expect(first.detection.detectedRoutes).toContain("/billing");
+      expect(first.configWritten).toBe(true);
+      expect(first.workflowWritten).toBe(true);
+      expect(fs.existsSync(path.join(tmpRepo, ".github/workflows/proofgate.yml"))).toBe(true);
+
+      const second = runInitWizard(tmpRepo);
+      expect(second.configWritten).toBe(false);
+      expect(second.workflowWritten).toBe(false);
+
+      const forced = runInitWizard(tmpRepo, { force: true });
+      expect(forced.configWritten).toBe(true);
+      expect(forced.workflowWritten).toBe(true);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

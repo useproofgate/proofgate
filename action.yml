@@ -1,0 +1,97 @@
+name: "ProofGate PR Proof-of-Work"
+description: "Deterministic PR verification: AST impact graph, Before/After visual diffs, auth/500-fuzz/IDOR probes, network storm detection, and SQL migration safety."
+
+inputs:
+  url:
+    description: "Live preview or local app URL for the PR head branch"
+    required: true
+  base-url:
+    description: "Optional production/staging/base URL for Before-vs-After pixel diffing"
+    required: false
+    default: ""
+  base-ref:
+    description: "Git base ref (defaults to GitHub PR base SHA)"
+    required: false
+    default: ""
+  head-ref:
+    description: "Git head ref (defaults to HEAD)"
+    required: false
+    default: "HEAD"
+  routes:
+    description: "Optional comma-separated routes (otherwise auto-traced from AST import graph)"
+    required: false
+    default: ""
+  login-email:
+    description: "Optional primary user email to authenticate before auditing protected routes"
+    required: false
+    default: ""
+  second-login-email:
+    description: "Optional secondary user email for cross-tenant IDOR verification"
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token for posting/updating the sticky PR Proof Packet comment"
+    required: false
+    default: ""
+  out-dir:
+    description: "Output directory for Proof Packet HTML, Markdown, JSON, screenshots, and failure traces"
+    required: false
+    default: "proofgate-report"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Install ProofGate & Chromium
+      shell: bash
+      run: |
+        cd "${{ github.action_path }}"
+        npm ci
+        npm run build
+        npx playwright install chromium
+
+    - name: Run ProofGate Verification
+      id: proofgate
+      shell: bash
+      continue-on-error: true
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PG_URL: ${{ inputs.url }}
+        PG_BASE_URL: ${{ inputs.base-url }}
+        PG_BASE_REF: ${{ inputs.base-ref || github.event.pull_request.base.sha || 'HEAD~1' }}
+        PG_HEAD_REF: ${{ inputs.head-ref }}
+        PG_ROUTES: ${{ inputs.routes }}
+        PG_LOGIN_EMAIL: ${{ inputs.login-email }}
+        PG_SECOND_LOGIN_EMAIL: ${{ inputs.second-login-email }}
+        PG_OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        ARGS=(check --repo "$GITHUB_WORKSPACE" --base "$PG_BASE_REF" --head "$PG_HEAD_REF" --url "$PG_URL" --out "$GITHUB_WORKSPACE/$PG_OUT_DIR")
+        if [ -n "$PG_BASE_URL" ]; then ARGS+=(--base-url "$PG_BASE_URL"); fi
+        if [ -n "$PG_ROUTES" ]; then ARGS+=(--routes "$PG_ROUTES"); fi
+        if [ -n "$PG_LOGIN_EMAIL" ]; then ARGS+=(--login-email "$PG_LOGIN_EMAIL"); fi
+        if [ -n "$PG_SECOND_LOGIN_EMAIL" ]; then ARGS+=(--second-login-email "$PG_SECOND_LOGIN_EMAIL"); fi
+        if [ -n "$GITHUB_TOKEN" ] && [ -n "${{ github.event.pull_request.number }}" ]; then
+          ARGS+=(--post-pr-comment --artifact-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
+        fi
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
+        echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+    - name: Upload Visual Proof Packet & Failure Traces
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: proofgate-packet
+        path: ${{ inputs.out-dir }}
+        retention-days: 14
+
+    - name: Enforce ProofGate Verdict
+      shell: bash
+      run: |
+        if [ "${{ steps.proofgate.outputs.exit_code }}" != "0" ]; then
+          echo "ProofGate blocked this PR. Download the proofgate-packet artifact to inspect visual diffs and Playwright traces."
+          exit 1
+        fi
