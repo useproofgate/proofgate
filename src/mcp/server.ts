@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fetchCloudInvariants } from "../cloud/uploader.js";
 import { analyzeSemanticRepoDiff } from "../graph/index.js";
 import { pinInvariant } from "../graph/pinnedInvariants.js";
 import { computeVerdict } from "../reportGenerator.js";
@@ -337,7 +338,10 @@ export function startMcpStdioServer(): void {
           if (args.loginEmail) {
             config.login = { ...(config.login ?? {}), url: config.login?.url || "/", email: String(args.loginEmail) };
           }
-          const diff = analyzeSemanticRepoDiff(repo, base, head, config);
+          const cloudTok = process.env.PROOFGATE_TOKEN || "";
+          const cloudUrl = process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+          const cloudInvariants = cloudTok ? await fetchCloudInvariants({ cloudUrl, token: cloudTok }) : [];
+          const diff = analyzeSemanticRepoDiff(repo, base, head, config, cloudInvariants);
           let routes: ProofPacket["routes"] = [];
           let moneyPaths: ProofPacket["moneyPaths"] = [];
           let authProbes: ProofPacket["authProbes"] = [];

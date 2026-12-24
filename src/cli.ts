@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { uploadCanaryToCloud, renderHostedThumbnailsMarkdown, uploadProofPacketToCloud } from "./cloud/uploader.js";
+import { fetchCloudInvariants, renderHostedThumbnailsMarkdown, uploadCanaryToCloud, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
 import { analyzeSemanticRepoDiff } from "./graph/index.js";
 import { loadPinnedInvariants, pinInvariant, removePinnedInvariant } from "./graph/pinnedInvariants.js";
@@ -331,10 +331,14 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   }
   const compareBaseUrl = opts.baseUrl || config.baseUrl;
 
+  const token = opts.token || process.env.PROOFGATE_TOKEN || "";
+  const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+  const cloudInvariants = token ? await fetchCloudInvariants({ cloudUrl, token }) : [];
+
   if (opts.format !== "agent-json") {
     console.log(`Building AST Semantic Change Graph (${opts.base}..${opts.head}) in ${opts.repo}...`);
   }
-  const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, config);
+  const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, config, cloudInvariants);
   if (opts.format !== "agent-json") {
     console.log(
       `  ${diff.files.length} files (+${diff.totalAdded}/-${diff.totalRemoved}), ${diff.findings.length} AST/Anti-Cheat/SQL finding(s), ${diff.changedApiRoutes.length} API route(s), ${diff.routeImpacts.length} AST-traced UI route(s)`
@@ -442,12 +446,10 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   }
 
   let hostedSection = "";
-  const token = opts.token || process.env.PROOFGATE_TOKEN || "";
   if (opts.upload || token) {
     if (!token) {
       throw new Error("--upload requires --token or PROOFGATE_TOKEN");
     }
-    const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
     const prNumber = opts.prNumber || detectPrNumberFromEnv();
     const uploaded = await uploadProofPacketToCloud(packet, {
       cloudUrl,

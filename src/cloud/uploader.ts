@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import type { ProofPacket, SmokeCanaryResult } from "../types.js";
+import type { PinnedInvariant, ProofPacket, SmokeCanaryResult } from "../types.js";
 
 export interface CloudUploadOptions {
   cloudUrl: string;
@@ -23,7 +23,52 @@ export interface CloudUploadResult {
   verdict: string;
   summary: string;
   review_url: string;
+  receipt_url?: string;
   route_images: CloudRouteImage[];
+}
+
+/**
+ * Pulls team-shared Permanent Bug Memory invariants from ProofGate Cloud
+ * (`GET /api/v1/ingest/invariants` via Bearer pg_tok_) so Cloud pins are enforced locally.
+ */
+export async function fetchCloudInvariants(opts: {
+  cloudUrl: string;
+  token: string;
+}): Promise<PinnedInvariant[]> {
+  if (!opts.token) return [];
+  const base = opts.cloudUrl.replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/api/v1/ingest/invariants`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${opts.token}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      invariants?: Array<{
+        id: string;
+        title: string;
+        severity: string;
+        kind: string;
+        pattern: string;
+        file_glob?: string;
+        detail?: string;
+        created_at?: string;
+      }>;
+    };
+    return (data.invariants ?? []).map((inv) => ({
+      id: inv.id,
+      title: inv.title,
+      severity: inv.severity === "warning" ? "warning" : "blocker",
+      kind: inv.kind === "require-regex" ? "require-regex" : "forbid-regex",
+      pattern: inv.pattern,
+      fileGlob: inv.file_glob || undefined,
+      detail: inv.detail || undefined,
+      createdAt: inv.created_at || "",
+    }));
+  } catch {
+    return [];
+  }
 }
 
 function readFileAsBase64(filePath?: string): string {
@@ -144,9 +189,10 @@ export async function uploadProofPacketToCloud(
 
 export function renderHostedThumbnailsMarkdown(upload: CloudUploadResult): string {
   const visualRows = upload.route_images.filter((r) => r.after_url);
+  const targetLink = upload.receipt_url || upload.review_url;
   const lines: string[] = [
     "",
-    `🔍 **[Open Interactive Optical Diff, Trace Viewer & 1-Click Baseline Approval](${upload.review_url})**`,
+    `🔍 **[Open Shareable Proof Receipt, Optical Diff & Trace Viewer](${targetLink})**`,
   ];
   if (visualRows.length > 0) {
     lines.push("", "| Route | Visual Δ vs `main` | Before (`main`) | After (PR) |", "|---|---|---|---|");

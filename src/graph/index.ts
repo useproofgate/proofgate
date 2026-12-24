@@ -6,6 +6,7 @@ import type {
   DiffFileStat,
   DiscoveredApiRoute,
   InvariantFinding,
+  PinnedInvariant,
   ProofGateConfig,
   UnverifiedFile,
 } from "../types.js";
@@ -201,7 +202,8 @@ export function analyzeSemanticRepoDiff(
   repoPath: string,
   baseRef: string,
   headRef: string,
-  config: ProofGateConfig = {}
+  config: ProofGateConfig = {},
+  extraInvariants: PinnedInvariant[] = []
 ): DiffAnalysis {
   const branchName = git(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]) || "HEAD";
   const isWorktree = headRef.toUpperCase() === "WORKTREE";
@@ -246,7 +248,7 @@ export function analyzeSemanticRepoDiff(
   findings.push(...analyzeAntiCheat(unifiedDiff, repoPath));
 
   const changedFilePaths = files.filter((f) => f.status !== "D").map((f) => f.path);
-  findings.push(...evaluatePinnedInvariants(repoPath, unifiedDiff, changedFilePaths));
+  findings.push(...evaluatePinnedInvariants(repoPath, unifiedDiff, changedFilePaths, extraInvariants));
 
   // 1. TS/TSX/JS AST Semantic Graph
   const tsGraph = buildTsSemanticGraph(repoPath, changedFilePaths, addedLinesByFile, Boolean(config.allowMailto));
