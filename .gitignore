@@ -1,0 +1,4 @@
+node_modules/
+dist/
+proofgate-report/
+.DS_Store
