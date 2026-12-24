@@ -33,6 +33,14 @@ inputs:
     description: "GitHub token for posting/updating the sticky PR Proof Packet comment"
     required: false
     default: ""
+  proofgate-token:
+    description: "Optional ProofGate Cloud upload token (pg_tok_...) for hosted Before/After diffs and main baselines"
+    required: false
+    default: ""
+  cloud-url:
+    description: "ProofGate Cloud API URL (default: https://app.proofgate.dev)"
+    required: false
+    default: "https://app.proofgate.dev"
   out-dir:
     description: "Output directory for Proof Packet HTML, Markdown, JSON, screenshots, and failure traces"
     required: false
@@ -60,6 +68,8 @@ runs:
       continue-on-error: true
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        PROOFGATE_TOKEN: ${{ inputs.proofgate-token }}
+        PROOFGATE_CLOUD_URL: ${{ inputs.cloud-url }}
         PG_URL: ${{ inputs.url }}
         PG_BASE_URL: ${{ inputs.base-url }}
         PG_BASE_REF: ${{ inputs.base-ref || github.event.pull_request.base.sha || 'HEAD~1' }}

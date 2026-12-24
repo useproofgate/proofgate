@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { analyzeSemanticRepoDiff } from "./graph/index.js";
+import { renderHostedThumbnailsMarkdown, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
 import { runInitWizard } from "./init/initWizard.js";
 import {
@@ -33,7 +34,11 @@ interface CliOpts {
   postPrComment: boolean;
   githubRepo?: string;
   prNumber?: number;
+  prTitle?: string;
   artifactUrl?: string;
+  upload: boolean;
+  cloudUrl?: string;
+  token?: string;
   force: boolean;
 }
 
@@ -82,6 +87,7 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     routes: [],
     skipBrowser: false,
     postPrComment: false,
+    upload: false,
     force: false,
   };
 
@@ -106,7 +112,11 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--post-pr-comment") opts.postPrComment = true;
     else if (a === "--github-repo") opts.githubRepo = next();
     else if (a === "--pr-number") opts.prNumber = Number(next()) || undefined;
+    else if (a === "--pr-title") opts.prTitle = next();
     else if (a === "--artifact-url") opts.artifactUrl = next();
+    else if (a === "--upload") opts.upload = true;
+    else if (a === "--cloud-url") opts.cloudUrl = next();
+    else if (a === "--token") opts.token = next();
     else if (a === "--force") opts.force = true;
     else if (a === "--help" || a === "-h") {
       printHelp();
@@ -272,11 +282,32 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     console.log(`  Playwright Spec:     ${packet.emittedSpecPath}`);
   }
 
+  let hostedSection = "";
+  const token = opts.token || process.env.PROOFGATE_TOKEN || "";
+  if (opts.upload || token) {
+    if (!token) {
+      throw new Error("--upload requires --token or PROOFGATE_TOKEN");
+    }
+    const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+    const prNumber = opts.prNumber || detectPrNumberFromEnv();
+    const uploaded = await uploadProofPacketToCloud(packet, {
+      cloudUrl,
+      token,
+      prNumber,
+      prTitle: opts.prTitle,
+    });
+    console.log(`  Cloud Review URL:    ${uploaded.review_url} (verdict: ${uploaded.verdict})`);
+    hostedSection = renderHostedThumbnailsMarkdown(uploaded);
+    if (uploaded.verdict === "BLOCK") {
+      packet.verdict = "BLOCK";
+    }
+  }
+
   if (opts.postPrComment) {
-    const token = process.env.GITHUB_TOKEN;
+    const ghToken = process.env.GITHUB_TOKEN;
     const repository = opts.githubRepo || process.env.GITHUB_REPOSITORY;
     const prNumber = opts.prNumber || detectPrNumberFromEnv();
-    if (!token || !repository || !prNumber) {
+    if (!ghToken || !repository || !prNumber) {
       throw new Error(
         "--post-pr-comment requires GITHUB_TOKEN, --github-repo (or GITHUB_REPOSITORY), and --pr-number (or GITHUB_EVENT_PATH)"
       );
@@ -284,8 +315,8 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     const res = await upsertGitHubPrComment({
       repository,
       prNumber,
-      token,
-      markdownBody: renderMarkdownReport(packet),
+      token: ghToken,
+      markdownBody: renderMarkdownReport(packet) + hostedSection,
       artifactUrl: opts.artifactUrl,
     });
     console.log(`  GitHub PR comment:   ${res.action} (#${res.commentId}) ${res.htmlUrl}`);

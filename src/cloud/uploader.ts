@@ -1,0 +1,150 @@
+import fs from "node:fs";
+import type { ProofPacket } from "../types.js";
+
+export interface CloudUploadOptions {
+  cloudUrl: string;
+  token: string;
+  prNumber?: number;
+  prTitle?: string;
+}
+
+export interface CloudRouteImage {
+  route: string;
+  visual_status: string;
+  diff_pct: number;
+  before_url: string;
+  after_url: string;
+  diff_url: string;
+  trace_url: string;
+}
+
+export interface CloudUploadResult {
+  run_id: string;
+  verdict: string;
+  summary: string;
+  review_url: string;
+  route_images: CloudRouteImage[];
+}
+
+function readFileAsBase64(filePath?: string): string {
+  if (!filePath || !fs.existsSync(filePath)) return "";
+  try {
+    return fs.readFileSync(filePath).toString("base64");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Uploads a completed ProofPacket (including Desktop/Mobile PNG screenshots and
+ * failure Playwright .zip traces) to ProofGate Cloud's `POST /api/v1/ingest/runs`.
+ */
+export async function uploadProofPacketToCloud(
+  packet: ProofPacket,
+  opts: CloudUploadOptions
+): Promise<CloudUploadResult> {
+  const base = opts.cloudUrl.replace(/\/+$/, "");
+  const payload = {
+    branch: packet.diff.branchName,
+    base_ref: packet.diff.baseRef,
+    head_commit: packet.diff.headCommit,
+    pr_number: opts.prNumber ?? 0,
+    pr_title: opts.prTitle ?? "",
+    target_url: packet.baseUrl,
+    verdict: packet.verdict,
+    summary: packet.summary,
+    duration_ms: packet.durationMs,
+    files_changed: packet.diff.files.length,
+    lines_added: packet.diff.totalAdded,
+    lines_removed: packet.diff.totalRemoved,
+    routes: packet.routes.map((r) => ({
+      route: r.route,
+      source: r.source,
+      impact_chains: r.impactChains,
+      desktop_passed: r.desktop.passed,
+      mobile_passed: r.mobile.passed,
+      desktop_overflow_px: r.desktop.horizontalOverflowPx,
+      mobile_overflow_px: r.mobile.horizontalOverflowPx,
+      console_errors: [...r.desktop.consoleErrors, ...r.mobile.consoleErrors],
+      network_issues: [...r.desktop.networkIssues, ...r.mobile.networkIssues],
+      network_storms: [...r.desktop.networkStorms, ...r.mobile.networkStorms],
+      head_desktop_base64: readFileAsBase64(r.desktop.screenshotPath),
+      head_mobile_base64: readFileAsBase64(r.mobile.screenshotPath),
+      trace_zip_base64: readFileAsBase64(r.tracePath),
+    })),
+    probes: [
+      ...packet.authProbes.map((p) => ({
+        kind: "auth",
+        method: p.method,
+        path: p.path,
+        framework: "auto",
+        status: p.status,
+        passed: p.passed,
+        note: p.note,
+        curl_repro: p.curlRepro ?? "",
+      })),
+      ...packet.fuzzProbes.map((f) => ({
+        kind: "fuzz",
+        method: f.method,
+        path: f.path,
+        payload_label: f.payloadLabel,
+        status: f.status,
+        passed: f.passed,
+        leaked_stack_trace: f.leakedStackTrace,
+        note: f.note,
+        curl_repro: f.curlRepro ?? "",
+      })),
+      ...packet.idorProbes.map((p) => ({
+        kind: "idor",
+        method: p.method,
+        path: p.path,
+        status: p.ownerStatus,
+        second_status: p.secondUserStatus,
+        passed: p.passed,
+        note: p.note,
+        curl_repro: p.curlRepro ?? "",
+      })),
+    ],
+    findings: packet.diff.findings.map((f) => ({
+      severity: f.severity,
+      category: f.category,
+      file: f.file,
+      line: f.line ?? 0,
+      title: f.title,
+      detail: f.detail,
+      snippet: f.snippet ?? "",
+    })),
+  };
+
+  const res = await fetch(`${base}/api/v1/ingest/runs`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${opts.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const errText = (await res.text()).slice(0, 240);
+    throw new Error(`ProofGate Cloud upload failed (HTTP ${res.status}): ${errText}`);
+  }
+  return (await res.json()) as CloudUploadResult;
+}
+
+export function renderHostedThumbnailsMarkdown(upload: CloudUploadResult): string {
+  const visualRows = upload.route_images.filter((r) => r.after_url);
+  const lines: string[] = [
+    "",
+    `🔍 **[Open Interactive Optical Diff, Trace Viewer & 1-Click Baseline Approval](${upload.review_url})**`,
+  ];
+  if (visualRows.length > 0) {
+    lines.push("", "| Route | Visual Δ vs `main` | Before (`main`) | After (PR) |", "|---|---|---|---|");
+    for (const r of visualRows.slice(0, 4)) {
+      const beforeCell = r.before_url ? `![Before ${r.route}](${r.before_url})` : "_New baseline_";
+      const afterImg = r.diff_url || r.after_url;
+      lines.push(`| \`${r.route}\` | **${r.diff_pct}%** (${r.visual_status}) | ${beforeCell} | ![After ${r.route}](${afterImg}) |`);
+    }
+  }
+  return lines.join("\n");
+}
