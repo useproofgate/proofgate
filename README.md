@@ -36,7 +36,7 @@ steps:
     uses: jordanlumley/proofgate@v0.3
     with:
       url: ${{ vars.PROOFGATE_PREVIEW_URL || 'http://127.0.0.1:5173' }}
-      cloud-url: https://app.proofgate.dev
+      cloud-url: https://app.useproofgate.dev
       proofgate-token: ${{ secrets.PROOFGATE_TOKEN }}
       github-token: ${{ secrets.GITHUB_TOKEN }}
       mutate: "true"

@@ -350,7 +350,7 @@ export function startMcpStdioServer(): void {
             config.login = { ...(config.login ?? {}), url: config.login?.url || "/", email: String(args.loginEmail) };
           }
           const cloudTok = process.env.PROOFGATE_TOKEN || "";
-          const cloudUrl = process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+          const cloudUrl = process.env.PROOFGATE_CLOUD_URL || "https://app.useproofgate.dev";
           const cloudInvariants = cloudTok ? await fetchCloudInvariants({ cloudUrl, token: cloudTok }) : [];
           const diff = analyzeSemanticRepoDiff(repo, base, head, config, cloudInvariants);
           const unifiedDiff = getRepoUnifiedDiff(repo, base, head);

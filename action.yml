@@ -46,9 +46,9 @@ inputs:
     required: false
     default: ""
   cloud-url:
-    description: "ProofGate Cloud API URL (default: https://app.proofgate.dev)"
+    description: "ProofGate Cloud API URL (default: https://app.useproofgate.dev)"
     required: false
-    default: "https://app.proofgate.dev"
+    default: "https://app.useproofgate.dev"
   out-dir:
     description: "Output directory for Proof Packet HTML, Markdown, JSON, screenshots, and failure traces"
     required: false

@@ -337,7 +337,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       if (!token) {
         throw new Error("--upload requires --token or PROOFGATE_TOKEN");
       }
-      const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+      const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.useproofgate.dev";
       const up = await uploadCanaryToCloud(canary, { cloudUrl, token });
       console.log(`  Uploaded canary ${up.canary_id} (${up.verdict}) to ${cloudUrl}`);
     }
@@ -378,7 +378,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   const compareBaseUrl = opts.baseUrl || config.baseUrl;
 
   const token = opts.token || process.env.PROOFGATE_TOKEN || "";
-  const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
+  const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.useproofgate.dev";
   const cloudInvariants = token ? await fetchCloudInvariants({ cloudUrl, token }) : [];
 
   if (opts.format !== "agent-json") {
