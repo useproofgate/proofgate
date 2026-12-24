@@ -5,6 +5,7 @@ import { analyzeSemanticRepoDiff } from "./graph/index.js";
 import { renderHostedThumbnailsMarkdown, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
 import { runInitWizard } from "./init/initWizard.js";
+import { formatAgentJson, startMcpStdioServer } from "./mcp/server.js";
 import {
   probeCrossTenantIdor,
   probeMalformedInputs,
@@ -39,6 +40,7 @@ interface CliOpts {
   upload: boolean;
   cloudUrl?: string;
   token?: string;
+  format: "human" | "agent-json";
   force: boolean;
 }
 
@@ -88,6 +90,7 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     skipBrowser: false,
     postPrComment: false,
     upload: false,
+    format: "human",
     force: false,
   };
 
@@ -117,6 +120,7 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--upload") opts.upload = true;
     else if (a === "--cloud-url") opts.cloudUrl = next();
     else if (a === "--token") opts.token = next();
+    else if (a === "--format") opts.format = next() === "agent-json" ? "agent-json" : "human";
     else if (a === "--force") opts.force = true;
     else if (a === "--help" || a === "-h") {
       printHelp();
@@ -151,6 +155,11 @@ function detectPrNumberFromEnv(): number | undefined {
 export async function runProofGate(argv: string[]): Promise<ProofPacket | null> {
   const startedAt = Date.now();
   const { cmd, opts } = parseArgs(argv);
+
+  if (cmd === "mcp") {
+    startMcpStdioServer();
+    return null;
+  }
 
   if (cmd === "init") {
     const res = runInitWizard(opts.repo, { force: opts.force });
@@ -274,12 +283,16 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   }
 
   const out = writeProofPacket(opts.out, packet);
-  console.log(`\nProofGate Verdict: ${verdict}`);
-  console.log(`  ${summary}`);
-  console.log(`  Markdown PR comment: ${out.markdownPath}`);
-  console.log(`  Visual Proof Packet: ${out.htmlPath}`);
-  if (packet.emittedSpecPath) {
-    console.log(`  Playwright Spec:     ${packet.emittedSpecPath}`);
+  if (opts.format === "agent-json") {
+    console.log(JSON.stringify(formatAgentJson(packet), null, 2));
+  } else {
+    console.log(`\nProofGate Verdict: ${verdict}`);
+    console.log(`  ${summary}`);
+    console.log(`  Markdown PR comment: ${out.markdownPath}`);
+    console.log(`  Visual Proof Packet: ${out.htmlPath}`);
+    if (packet.emittedSpecPath) {
+      console.log(`  Playwright Spec:     ${packet.emittedSpecPath}`);
+    }
   }
 
   let hostedSection = "";
@@ -330,12 +343,16 @@ const isDirectRun =
   (process.argv[1].endsWith("/cli.js") || process.argv[1].endsWith("/cli.ts"));
 
 if (isDirectRun) {
-  runProofGate(process.argv.slice(2))
-    .then((packet) => {
-      process.exit(packet && packet.verdict === "BLOCK" ? 1 : 0);
-    })
-    .catch((err) => {
-      console.error("ProofGate error:", err instanceof Error ? err.message : err);
-      process.exit(2);
-    });
+  if (process.argv[2] === "mcp") {
+    startMcpStdioServer();
+  } else {
+    runProofGate(process.argv.slice(2))
+      .then((packet) => {
+        process.exit(packet && packet.verdict === "BLOCK" ? 1 : 0);
+      })
+      .catch((err) => {
+        console.error("ProofGate error:", err instanceof Error ? err.message : err);
+        process.exit(2);
+      });
+  }
 }

@@ -36,6 +36,13 @@ export interface RouteImpact {
   changedFiles: string[];
 }
 
+export interface UnverifiedFile {
+  path: string;
+  added: number;
+  removed: number;
+  reason: string;
+}
+
 export interface DiffAnalysis {
   repoPath: string;
   baseRef: string;
@@ -48,6 +55,7 @@ export interface DiffAnalysis {
   inferredUiRoutes: string[];
   routeImpacts: RouteImpact[];
   changedApiRoutes: DiscoveredApiRoute[];
+  unverifiedFiles: UnverifiedFile[];
   findings: InvariantFinding[];
 }
 

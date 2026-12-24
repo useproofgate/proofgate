@@ -380,13 +380,12 @@ async function auditViewport(
   const stormThreshold = config.stormThreshold ?? 10;
   const networkStorms = detectNetworkStorms(recordedRequests, stormThreshold, 3000);
 
-  const mailtoFail = !config.allowMailto && dom.mailtoLinks > 0;
+  // Never hard-BLOCK on unlabeled icon buttons or mailto: links (downgraded to WARN
+  // so first-time teams don't get blocked on cosmetic accessibility/copy items on PR #1).
   const passed =
     dom.horizontalOverflowPx === 0 &&
     dom.brokenImages === 0 &&
     dom.nestedInteractive === 0 &&
-    dom.unlabeledIconButtons === 0 &&
-    !mailtoFail &&
     consoleErrors.length === 0 &&
     pageErrors.length === 0 &&
     networkIssues.length === 0 &&

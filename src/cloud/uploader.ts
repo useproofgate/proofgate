@@ -57,6 +57,7 @@ export async function uploadProofPacketToCloud(
     files_changed: packet.diff.files.length,
     lines_added: packet.diff.totalAdded,
     lines_removed: packet.diff.totalRemoved,
+    unverified_files: packet.diff.unverifiedFiles ?? [],
     routes: packet.routes.map((r) => ({
       route: r.route,
       source: r.source,

@@ -28,6 +28,13 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     (sum, r) => sum + (r.mobile.smallTapTargets > 0 ? 1 : 0),
     0
   );
+  const softA11yWarnings = packet.routes.reduce(
+    (sum, r) =>
+      sum +
+      (r.desktop.unlabeledIconButtons > 0 || r.mobile.unlabeledIconButtons > 0 ? 1 : 0) +
+      (r.desktop.mailtoLinks > 0 || r.mobile.mailtoLinks > 0 ? 1 : 0),
+    0
+  );
 
   if (
     blockers > 0 ||
@@ -48,7 +55,7 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     };
   }
 
-  const totalWarns = warnings + modalWarnings + mobileTapWarnings;
+  const totalWarns = warnings + modalWarnings + mobileTapWarnings + softA11yWarnings;
   if (totalWarns > 0) {
     return {
       verdict: "WARN",
@@ -194,6 +201,20 @@ export function renderMarkdownReport(packet: ProofPacket): string {
       const badge = f.severity === "blocker" ? "🚫 BLOCKER" : "⚠️ WARN";
       const loc = f.line ? `\`${f.file}:${f.line}\`` : `\`${f.file}\``;
       lines.push(`| ${badge} | ${f.category} | ${loc} | **${f.title}** — ${f.detail} |`);
+    }
+    lines.push("");
+  }
+
+  if (packet.diff.unverifiedFiles && packet.diff.unverifiedFiles.length > 0) {
+    lines.push("## 4. Unverified Surface (Needs Human Eyes)", "");
+    lines.push(
+      `> ${packet.diff.unverifiedFiles.length} changed source file(s) had **0 live browser or API probe hits**. Focus manual code review here:`,
+      "",
+      "| File | Diff | Why Unverified |",
+      "|---|---|---|"
+    );
+    for (const u of packet.diff.unverifiedFiles.slice(0, 20)) {
+      lines.push(`| \`${u.path}\` | \`+${u.added}/-${u.removed}\` | ${u.reason} |`);
     }
     lines.push("");
   }
@@ -435,6 +456,26 @@ export function renderHtmlReport(packet: ProofPacket): string {
 
     <h2>3. AST, SQL Migration &amp; Deterministic Static Invariants</h2>
     <div class="card">${findingsHtml}</div>
+
+    ${
+      packet.diff.unverifiedFiles && packet.diff.unverifiedFiles.length > 0
+        ? `<h2>4. Unverified Surface (Needs Human Eyes)</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>File</th><th>Diff</th><th>Why Unverified</th></tr></thead>
+        <tbody>
+          ${packet.diff.unverifiedFiles
+            .slice(0, 20)
+            .map(
+              (u) =>
+                `<tr><td class="mono">${escHtml(u.path)}</td><td class="mono">+${u.added}/-${u.removed}</td><td>${escHtml(u.reason)}</td></tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>`
+        : ""
+    }
   </div>
   <script>
     const themeBtn = document.getElementById('pg-theme-toggle');

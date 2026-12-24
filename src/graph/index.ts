@@ -7,9 +7,11 @@ import type {
   DiscoveredApiRoute,
   InvariantFinding,
   ProofGateConfig,
+  UnverifiedFile,
 } from "../types.js";
 import { isPublicApiPath, parseGoRouterSource } from "./goRouter.js";
 import { analyzeSqlMigrationSafety } from "./sqlMigration.js";
+import { analyzeTestWeakening } from "./testWeakening.js";
 import { buildTsSemanticGraph, isTestFilePath } from "./tsGraph.js";
 
 function git(repoPath: string, args: string[]): string {
@@ -240,6 +242,7 @@ export function analyzeSemanticRepoDiff(
 
   const unifiedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
   const { addedLinesByFile, findings } = parseUnifiedDiffHunks(unifiedDiff, files, config);
+  findings.push(...analyzeTestWeakening(unifiedDiff));
 
   const changedFilePaths = files.filter((f) => f.status !== "D").map((f) => f.path);
 
@@ -318,6 +321,39 @@ export function analyzeSemanticRepoDiff(
   // Deduplicate findings by id
   const dedupFindings = Array.from(new Map(findings.map((f) => [f.id, f])).values());
 
+  // Compute "Unverified Surface": changed source files that had 0 live UI route hits and 0 discovered API probes
+  const coveredFiles = new Set<string>();
+  for (const impact of tsGraph.routeImpacts) {
+    for (const f of impact.changedFiles) coveredFiles.add(f);
+    for (const chain of impact.impactChains) {
+      for (const node of chain) coveredFiles.add(node);
+    }
+  }
+  const changedApiRoutes = Array.from(apiRoutesMap.values()).filter((r) => !isPublicApiPath(r.path) || true);
+  for (const r of changedApiRoutes) coveredFiles.add(r.file);
+
+  const unverifiedFiles: UnverifiedFile[] = [];
+  for (const f of files) {
+    if (f.status === "D" || isLockOrGenerated(f.path) || isTestFilePath(f.path)) continue;
+    if (/\.(md|txt|png|jpg|jpeg|svg|ico|gitignore)$/i.test(f.path)) continue;
+    if (coveredFiles.has(f.path)) continue;
+
+    let reason = "No AST route impact or live API probe hit — review manually";
+    if (/\.sql$/i.test(f.path)) reason = "Database migration (statically checked, 0 live runtime hits)";
+    else if (/\.(go|py|rb|rs|java)$/i.test(f.path)) reason = "Backend / worker logic with 0 directly probed HTTP routes";
+    else if (/\.(yml|yaml|json|toml|dockerfile)$/i.test(f.path) || f.path.endsWith("Dockerfile"))
+      reason = "Config / infrastructure file (0 live runtime hits)";
+    else if (/\.(ts|tsx|js|jsx|css)$/i.test(f.path))
+      reason = "Frontend / shared module not statically linked to a discovered route";
+
+    unverifiedFiles.push({
+      path: f.path,
+      added: f.added,
+      removed: f.removed,
+      reason,
+    });
+  }
+
   return {
     repoPath,
     baseRef,
@@ -329,7 +365,8 @@ export function analyzeSemanticRepoDiff(
     totalRemoved,
     inferredUiRoutes: tsGraph.routeImpacts.map((r) => r.route),
     routeImpacts: tsGraph.routeImpacts,
-    changedApiRoutes: Array.from(apiRoutesMap.values()).filter((r) => !isPublicApiPath(r.path) || true),
+    changedApiRoutes,
+    unverifiedFiles,
     findings: dedupFindings,
   };
 }

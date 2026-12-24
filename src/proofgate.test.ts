@@ -4,7 +4,9 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { parseGoRouterSource } from "./graph/goRouter.js";
 import { analyzeSqlMigrationSafety } from "./graph/sqlMigration.js";
+import { analyzeTestWeakening } from "./graph/testWeakening.js";
 import { buildTsSemanticGraph } from "./graph/tsGraph.js";
+import { formatAgentJson } from "./mcp/server.js";
 import { parseUnifiedDiffHunks } from "./graph/index.js";
 import { STICKY_MARKER, upsertGitHubPrComment } from "./github/comment.js";
 import { runInitWizard } from "./init/initWizard.js";
@@ -145,6 +147,7 @@ describe("reportGenerator & specEmitter", () => {
       inferredUiRoutes: ["/datasets"],
       routeImpacts: [],
       changedApiRoutes: [],
+      unverifiedFiles: [],
       findings: [],
     },
     authProbes: [
@@ -321,5 +324,56 @@ describe("runInitWizard", () => {
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("analyzeTestWeakening & formatAgentJson", () => {
+  it("flags .skip() and deleted assertions in test files without false positives on replaced assertions", () => {
+    const diff = [
+      "diff --git a/web/src/App.test.tsx b/web/src/App.test.tsx",
+      "@@ -10,4 +10,3 @@",
+      "-  expect(res.status).toBe(200);",
+      "+  it.skip('flaky auth test', () => {});",
+      "@@ -30,2 +29,2 @@",
+      "-  expect(a).toBe(1);",
+      "+  expect(a).toBe(2);",
+    ].join("\n");
+
+    const findings = analyzeTestWeakening(diff);
+    expect(findings.some((f) => f.id.startsWith("test-skipped:"))).toBe(true);
+    expect(findings.some((f) => f.id.startsWith("test-assertions-deleted:"))).toBe(true);
+    // Second hunk replaced expect(a).toBe(1) with expect(a).toBe(2) -> must NOT flag deleted assertions
+    expect(findings.filter((f) => f.id.startsWith("test-assertions-deleted:"))).toHaveLength(1);
+  });
+
+  it("formats compact structured agent-json with unverified surface", () => {
+    const agent = formatAgentJson({
+      generatedAt: "2026-12-24T00:00:00.000Z",
+      baseUrl: "http://127.0.0.1:4499",
+      durationMs: 1200,
+      verdict: "WARN",
+      summary: "Verified",
+      diff: {
+        repoPath: "/tmp/r",
+        baseRef: "main",
+        headRef: "HEAD",
+        branchName: "feat/x",
+        headCommit: "abc",
+        files: [],
+        totalAdded: 10,
+        totalRemoved: 0,
+        inferredUiRoutes: [],
+        routeImpacts: [],
+        changedApiRoutes: [],
+        unverifiedFiles: [{ path: "api/worker.go", added: 10, removed: 0, reason: "Background worker" }],
+        findings: [],
+      },
+      authProbes: [],
+      fuzzProbes: [],
+      idorProbes: [],
+      routes: [],
+    });
+    expect(agent.unverifiedSurface).toHaveLength(1);
+    expect(agent.unverifiedSurface[0].path).toBe("api/worker.go");
   });
 });
