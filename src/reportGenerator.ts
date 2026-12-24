@@ -17,11 +17,11 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
   const blockers = packet.diff.findings.filter((f) => f.severity === "blocker").length;
   const warnings = packet.diff.findings.filter((f) => f.severity === "warning").length;
   const failedAuthProbes = packet.authProbes.filter((p) => !p.passed).length;
+  const failedFuzzProbes = packet.fuzzProbes.filter((p) => !p.passed).length;
+  const failedIdorProbes = packet.idorProbes.filter((p) => !p.passed).length;
   const failedRoutes = packet.routes.filter((r) => !r.passed).length;
   const modalWarnings = packet.routes.reduce(
-    (sum, r) =>
-      sum +
-      r.desktop.modalsTested.filter((m) => m.issues.length > 0).length,
+    (sum, r) => sum + r.desktop.modalsTested.filter((m) => m.issues.length > 0).length,
     0
   );
   const mobileTapWarnings = packet.routes.reduce(
@@ -29,10 +29,18 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     0
   );
 
-  if (blockers > 0 || failedAuthProbes > 0 || failedRoutes > 0) {
+  if (
+    blockers > 0 ||
+    failedAuthProbes > 0 ||
+    failedFuzzProbes > 0 ||
+    failedIdorProbes > 0 ||
+    failedRoutes > 0
+  ) {
     const parts: string[] = [];
-    if (blockers > 0) parts.push(`${blockers} static blocker(s)`);
-    if (failedAuthProbes > 0) parts.push(`${failedAuthProbes} unauthenticated API auth failure(s)`);
+    if (blockers > 0) parts.push(`${blockers} static/AST blocker(s)`);
+    if (failedAuthProbes > 0) parts.push(`${failedAuthProbes} unauthenticated API auth leak(s)`);
+    if (failedFuzzProbes > 0) parts.push(`${failedFuzzProbes} API 500-crash/stack-leak failure(s)`);
+    if (failedIdorProbes > 0) parts.push(`${failedIdorProbes} cross-tenant IDOR leak(s)`);
     if (failedRoutes > 0) parts.push(`${failedRoutes}/${packet.routes.length} route(s) failed browser verification`);
     return {
       verdict: "BLOCK",
@@ -44,13 +52,13 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
   if (totalWarns > 0) {
     return {
       verdict: "WARN",
-      summary: `Verified ${packet.routes.length} route(s) live across Desktop & Mobile with 0 blockers and ${totalWarns} warning(s) to review.`,
+      summary: `Verified ${packet.routes.length} route(s), ${packet.authProbes.length} auth probe(s), and ${packet.fuzzProbes.length} fuzz probe(s) with 0 blockers and ${totalWarns} warning(s).`,
     };
   }
 
   return {
     verdict: "PASS",
-    summary: `All ${packet.routes.length} route(s), ${packet.authProbes.length} auth boundary probe(s), and static invariants passed with zero errors.`,
+    summary: `All ${packet.routes.length} route(s), ${packet.authProbes.length} auth probe(s), ${packet.fuzzProbes.length} fuzz probe(s), ${packet.idorProbes.length} IDOR probe(s), and AST invariants passed.`,
   };
 }
 
@@ -63,7 +71,7 @@ export function renderMarkdownReport(packet: ProofPacket): string {
     "",
     `- **Branch / Commit:** \`${packet.diff.branchName}\` (\`${packet.diff.headCommit}\` vs \`${packet.diff.baseRef}\`)`,
     `- **Diff Blast Radius:** ${packet.diff.files.length} files (\`+${packet.diff.totalAdded}\` / \`-${packet.diff.totalRemoved}\`)`,
-    `- **Target URL:** \`${packet.baseUrl}\` · **Duration:** ${(packet.durationMs / 1000).toFixed(1)}s`,
+    `- **Target URL:** \`${packet.baseUrl}\`${packet.compareBaseUrl ? ` vs Base \`${packet.compareBaseUrl}\`` : ""} · **Duration:** ${(packet.durationMs / 1000).toFixed(1)}s`,
     "",
   ];
 
@@ -72,25 +80,34 @@ export function renderMarkdownReport(packet: ProofPacket): string {
     lines.push("_No UI routes verified._", "");
   } else {
     lines.push(
-      "| Route | Source | Desktop | Mobile | Console / Page Errs | HTTP ≥400 | Interactive Probed |",
+      "| Route | Provenance (AST Impact) | Desktop | Mobile | Visual Δ | Errs / ≥400 / Storms | Interactive |",
       "|---|---|---|---|---|---|---|"
     );
     for (const r of packet.routes) {
-      const dStatus = r.desktop.passed ? "✅ Pass" : `🚫 Fail (${r.desktop.horizontalOverflowPx}px ovf)`;
-      const mStatus = r.mobile.passed ? "✅ Pass" : `🚫 Fail (${r.mobile.horizontalOverflowPx}px ovf)`;
+      const dStatus = r.desktop.passed ? "✅ Pass" : `🚫 Fail`;
+      const mStatus = r.mobile.passed ? "✅ Pass" : `🚫 Fail`;
       const errs =
         r.desktop.consoleErrors.length +
         r.desktop.pageErrors.length +
         r.mobile.consoleErrors.length +
         r.mobile.pageErrors.length;
       const net = r.desktop.networkIssues.length + r.mobile.networkIssues.length;
-      const probed = [
-        r.desktop.tabsTested.length > 0 ? `${r.desktop.tabsTested.length} tab(s)` : "",
-        r.desktop.modalsTested.length > 0 ? `${r.desktop.modalsTested.length} modal(s)` : "",
-      ]
-        .filter(Boolean)
-        .join(", ") || "—";
-      lines.push(`| \`${r.route}\` | ${r.source} | ${dStatus} | ${mStatus} | ${errs} | ${net} | ${probed} |`);
+      const storms = r.desktop.networkStorms.length + r.mobile.networkStorms.length;
+      const vdiff = r.desktop.visualDiff
+        ? `${r.desktop.visualDiff.diffPercent}%`
+        : "—";
+      const prov =
+        r.impactChains.length > 0
+          ? `\`${r.impactChains[0].slice(0, -1).map((p) => path.basename(p)).join(" → ")}\``
+          : r.source;
+      const probed =
+        [
+          r.desktop.tabsTested.length > 0 ? `${r.desktop.tabsTested.length} tab(s)` : "",
+          r.desktop.modalsTested.length > 0 ? `${r.desktop.modalsTested.length} modal(s)` : "",
+        ]
+          .filter(Boolean)
+          .join(", ") || "—";
+      lines.push(`| \`${r.route}\` | ${prov} | ${dStatus} | ${mStatus} | ${vdiff} | ${errs} / ${net} / ${storms} | ${probed} |`);
     }
     lines.push("");
 
@@ -100,33 +117,75 @@ export function renderMarkdownReport(packet: ProofPacket): string {
         browserNotes.push(`- ⚠️ \`${r.route}\` (mobile): ${r.mobile.smallTapTargets} visible button(s) under 30px tall`);
       }
       for (const m of r.desktop.modalsTested) {
-        for (const mi of m.issues) {
-          browserNotes.push(`- ⚠️ \`${r.route}\` modal "${m.triggerLabel}": ${mi}`);
-        }
+        for (const mi of m.issues) browserNotes.push(`- ⚠️ \`${r.route}\` modal "${m.triggerLabel}": ${mi}`);
       }
       for (const vp of [r.desktop, r.mobile]) {
+        if (vp.horizontalOverflowPx > 0) {
+          browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}): ${vp.horizontalOverflowPx}px horizontal overflow`);
+        }
+        for (const s of vp.networkStorms) {
+          browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) NETWORK STORM: \`${s.method} ${s.pathname}\` fired ${s.count}× in ${s.windowMs}ms`);
+        }
         for (const e of vp.consoleErrors) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) console.error: \`${e}\``);
         for (const e of vp.pageErrors) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) pageerror: \`${e}\``);
         for (const n of vp.networkIssues) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) HTTP ${n.status} ${n.method} \`${n.url}\``);
       }
+      if (r.tracePath) {
+        browserNotes.push(`- 🔍 Replayable Playwright trace saved: \`${r.tracePath}\``);
+      }
     }
     if (browserNotes.length > 0) {
-      lines.push("**Browser Findings:**", "", ...browserNotes, "");
+      lines.push("**Browser Findings & Repro Traces:**", "", ...browserNotes, "");
     }
   }
 
-  lines.push("## 2. Live Unauthenticated Auth Boundary Probes", "");
-  if (packet.authProbes.length === 0) {
-    lines.push("_No protected API routes changed in this diff._", "");
+  lines.push("## 2. Live API Boundary Proofs (Auth · 500-Fuzz · Cross-Tenant IDOR)", "");
+  if (packet.authProbes.length === 0 && packet.fuzzProbes.length === 0 && packet.idorProbes.length === 0) {
+    lines.push("_No protected or mutating API routes changed in this diff._", "");
   } else {
-    lines.push("| Endpoint | Unauthenticated HTTP | Result |", "|---|---|---|");
-    for (const p of packet.authProbes) {
-      lines.push(`| \`${p.method} ${p.path}\` | \`${p.status}\` | ${p.passed ? "✅" : "🚫"} ${p.note} |`);
+    if (packet.authProbes.length > 0) {
+      lines.push("### Unauthenticated Boundary Probes", "", "| Endpoint | Status | Result |", "|---|---|---|");
+      for (const p of packet.authProbes) {
+        lines.push(`| \`${p.method} ${p.path}\` | \`${p.status}\` | ${p.passed ? "✅" : "🚫"} ${p.note} |`);
+      }
+      lines.push("");
     }
-    lines.push("");
+    if (packet.fuzzProbes.length > 0) {
+      const failed = packet.fuzzProbes.filter((f) => !f.passed);
+      if (failed.length === 0) {
+        lines.push(
+          `### Malformed-Input / 500-Panic Fuzz Probes`,
+          "",
+          `✅ All **${packet.fuzzProbes.length}** malformed-JSON and wrong-type probes returned clean non-5xx responses with zero stack traces.`,
+          ""
+        );
+      } else {
+        lines.push("### Malformed-Input / 500-Panic Fuzz Probes", "", "| Endpoint | Payload | Status | Result |", "|---|---|---|---|");
+        for (const f of packet.fuzzProbes) {
+          lines.push(`| \`${f.method} ${f.path}\` | \`${f.payloadLabel}\` | \`${f.status}\` | ${f.passed ? "✅" : "🚫"} ${f.note} |`);
+        }
+        lines.push("");
+      }
+    }
+    if (packet.idorProbes.length > 0) {
+      lines.push("### Cross-Tenant IDOR Probes", "", "| Resource | Owner HTTP | User B HTTP | Result |", "|---|---|---|---|");
+      for (const p of packet.idorProbes) {
+        lines.push(`| \`${p.method} ${p.path}\` | \`${p.ownerStatus}\` | \`${p.secondUserStatus}\` | ${p.passed ? "✅" : "🚫"} ${p.note} |`);
+      }
+      lines.push("");
+    }
+
+    const repros = [
+      ...packet.authProbes.filter((p) => !p.passed && p.curlRepro).map((p) => p.curlRepro!),
+      ...packet.fuzzProbes.filter((p) => !p.passed && p.curlRepro).map((p) => p.curlRepro!),
+      ...packet.idorProbes.filter((p) => !p.passed && p.curlRepro).map((p) => p.curlRepro!),
+    ];
+    if (repros.length > 0) {
+      lines.push("**One-Shot Repro Commands:**", "", "```bash", ...repros, "```", "");
+    }
   }
 
-  lines.push("## 3. Deterministic Static & Security Invariants", "");
+  lines.push("## 3. AST & Deterministic Static Invariants", "");
   if (packet.diff.findings.length === 0) {
     lines.push("✅ Zero security, auth-removal, secret, or suppression regressions detected in diff.", "");
   } else {
@@ -156,13 +215,14 @@ export function renderHtmlReport(packet: ProofPacket): string {
       : "rgba(185,28,28,0.11)";
 
   const routeCards = packet.routes
-    .map((r) => {
+    .map((r, routeIdx) => {
       const issues: string[] = [];
       for (const vp of [r.desktop, r.mobile]) {
         if (vp.horizontalOverflowPx > 0) issues.push(`${vp.viewport}: ${vp.horizontalOverflowPx}px horizontal overflow`);
         if (vp.brokenImages > 0) issues.push(`${vp.viewport}: ${vp.brokenImages} broken image(s)`);
         if (vp.nestedInteractive > 0) issues.push(`${vp.viewport}: ${vp.nestedInteractive} nested interactive element(s)`);
         if (vp.unlabeledIconButtons > 0) issues.push(`${vp.viewport}: ${vp.unlabeledIconButtons} unlabeled icon button(s)`);
+        for (const s of vp.networkStorms) issues.push(`${vp.viewport} NETWORK STORM: ${s.method} ${s.pathname} fired ${s.count}× in ${s.windowMs}ms`);
         for (const e of vp.consoleErrors) issues.push(`${vp.viewport} console.error: ${e}`);
         for (const e of vp.pageErrors) issues.push(`${vp.viewport} pageerror: ${e}`);
         for (const n of vp.networkIssues) issues.push(`${vp.viewport} HTTP ${n.status} ${n.method} ${n.url}`);
@@ -174,33 +234,65 @@ export function renderHtmlReport(packet: ProofPacket): string {
         issues.push(`mobile warning: ${r.mobile.smallTapTargets} button(s) under 30px tall`);
       }
 
+      const chainHtml =
+        r.impactChains.length > 0
+          ? `<div class="chain-strip"><strong>AST Impact Graph:</strong> ${r.impactChains
+              .slice(0, 2)
+              .map((c) => `<code>${escHtml(c.join(" → "))}</code>`)
+              .join(" · ")}</div>`
+          : "";
+
+      const vd = r.desktop.visualDiff;
+      const desktopFigHtml = vd
+        ? `
+          <figure>
+            <figcaption class="fig-head">
+              <span>Desktop (1440×900) · <strong class="${vd.changed ? "warn-txt" : "ok-txt"}">${vd.diffPercent}% visual Δ</strong></span>
+              <span class="diff-tabs" data-target="shot-d-${routeIdx}">
+                <button type="button" class="dtab active" data-src="after">After (Head)</button>
+                <button type="button" class="dtab" data-src="before">Before (Base)</button>
+                <button type="button" class="dtab" data-src="diff">Diff Mask</button>
+              </span>
+            </figcaption>
+            <img id="shot-d-${routeIdx}"
+              src="${r.desktop.screenshotDataUrl}"
+              data-after="${r.desktop.screenshotDataUrl}"
+              data-before="${vd.baseScreenshotDataUrl || ""}"
+              data-diff="${vd.diffScreenshotDataUrl || ""}"
+              alt="Desktop screenshot of ${escHtml(r.route)}" />
+          </figure>`
+        : `
+          <figure>
+            <figcaption>Desktop (1440×900) · <code>${escHtml(r.desktop.finalUrl)}</code></figcaption>
+            <img src="${r.desktop.screenshotDataUrl}" alt="Desktop screenshot of ${escHtml(r.route)}" />
+          </figure>`;
+
       return `
       <section class="card">
         <div class="card-head">
           <div>
             <span class="mono route-title">${escHtml(r.route)}</span>
             <span class="pill">${escHtml(r.source)}</span>
+            ${r.tracePath ? `<span class="pill err-pill">trace: ${escHtml(path.basename(r.tracePath))}</span>` : ""}
           </div>
           <span class="badge ${r.passed ? "ok" : "err"}">${r.passed ? "VERIFIED" : "FAILED"}</span>
         </div>
+        ${chainHtml}
         ${
           issues.length > 0
             ? `<div class="issue-box">${issues.map((i) => `<div>• ${escHtml(i)}</div>`).join("")}</div>`
-            : `<div class="ok-strip">Zero console errors · Zero HTTP ≥400 · 0px overflow on Desktop &amp; Mobile${
-                r.desktop.tabsTested.length ? ` · Tabs clicked: ${escHtml(r.desktop.tabsTested.join(", "))}` : ""
+            : `<div class="ok-strip">Zero console errors · Zero HTTP ≥400 · Zero network storms · 0px overflow${
+                r.desktop.tabsTested.length ? ` · Tabs: ${escHtml(r.desktop.tabsTested.join(", "))}` : ""
               }${
                 r.desktop.modalsTested.length
-                  ? ` · Modal verified: ${escHtml(r.desktop.modalsTested.map((m) => m.triggerLabel).join(", "))}`
+                  ? ` · Modal: ${escHtml(r.desktop.modalsTested.map((m) => m.triggerLabel).join(", "))}`
                   : ""
               }</div>`
         }
         <div class="shots">
-          <figure>
-            <figcaption>Desktop (1440×900) · <code>${escHtml(r.desktop.finalUrl)}</code></figcaption>
-            <img src="${r.desktop.screenshotDataUrl}" alt="Desktop screenshot of ${escHtml(r.route)}" />
-          </figure>
+          ${desktopFigHtml}
           <figure class="mobile-fig">
-            <figcaption>Mobile (390×844)</figcaption>
+            <figcaption>Mobile (390×844)${r.mobile.visualDiff ? ` · ${r.mobile.visualDiff.diffPercent}% Δ` : ""}</figcaption>
             <img src="${r.mobile.screenshotDataUrl}" alt="Mobile screenshot of ${escHtml(r.route)}" />
           </figure>
           ${r.desktop.modalsTested
@@ -218,9 +310,29 @@ export function renderHtmlReport(packet: ProofPacket): string {
     })
     .join("\n");
 
+  const apiRows = [
+    ...packet.authProbes.map(
+      (p) =>
+        `<tr><td><span class="pill">AUTH</span></td><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.status}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(p.note)}${p.curlRepro ? `<pre class="mono">${escHtml(p.curlRepro)}</pre>` : ""}</td></tr>`
+    ),
+    ...packet.fuzzProbes.map(
+      (f) =>
+        `<tr><td><span class="pill">FUZZ · ${escHtml(f.payloadLabel)}</span></td><td class="mono">${escHtml(f.method)} ${escHtml(f.path)}</td><td class="mono">${f.status}</td><td><span class="badge ${f.passed ? "ok" : "err"}">${f.passed ? "PASS" : "FAIL"}</span> ${escHtml(f.note)}${f.curlRepro ? `<pre class="mono">${escHtml(f.curlRepro)}</pre>` : ""}</td></tr>`
+    ),
+    ...packet.idorProbes.map(
+      (p) =>
+        `<tr><td><span class="pill">IDOR</span></td><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.ownerStatus} / ${p.secondUserStatus}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(p.note)}${p.curlRepro ? `<pre class="mono">${escHtml(p.curlRepro)}</pre>` : ""}</td></tr>`
+    ),
+  ];
+
+  const probesHtml =
+    apiRows.length === 0
+      ? `<div class="muted">No newly modified protected or mutating API routes detected in diff.</div>`
+      : `<table><thead><tr><th>Check</th><th>Endpoint</th><th>Status</th><th>Result</th></tr></thead><tbody>${apiRows.join("")}</tbody></table>`;
+
   const findingsHtml =
     packet.diff.findings.length === 0
-      ? `<div class="ok-strip">Zero static security, auth-removal, secret, or suppression issues found across ${packet.diff.files.length} changed files.</div>`
+      ? `<div class="ok-strip">Zero AST security, auth-removal, secret, or suppression regressions found across ${packet.diff.files.length} changed files.</div>`
       : packet.diff.findings
           .map(
             (f) => `
@@ -235,16 +347,6 @@ export function renderHtmlReport(packet: ProofPacket): string {
           )
           .join("");
 
-  const probesHtml =
-    packet.authProbes.length === 0
-      ? `<div class="muted">No newly modified protected API routes detected in diff.</div>`
-      : `<table><thead><tr><th>Endpoint</th><th>Unauth Status</th><th>Result</th></tr></thead><tbody>${packet.authProbes
-          .map(
-            (p) =>
-              `<tr><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.status}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(p.note)}</td></tr>`
-          )
-          .join("")}</tbody></table>`;
-
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -253,8 +355,8 @@ export function renderHtmlReport(packet: ProofPacket): string {
 <title>ProofGate Packet — ${escHtml(packet.diff.branchName)} (${escHtml(packet.verdict)})</title>
 <style>
   body { margin:0; font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif; background:#FAF9F7; color:#141413; line-height:1.5; }
-  .wrap { max-width:1160px; margin:0 auto; padding:28px 24px 64px; }
-  .mono { font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .wrap { max-width:1180px; margin:0 auto; padding:28px 24px 64px; }
+  .mono, code { font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace; }
   .hero { background:#fff; border:1px solid rgba(24,24,27,.1); border-radius:18px; padding:22px 24px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:16px; align-items:center; margin-bottom:22px; }
   .verdict { font-size:13px; font-weight:700; padding:6px 14px; border-radius:999px; color:${verdictColor}; background:${verdictBg}; letter-spacing:.04em; }
   .meta { font-size:12.5px; color:#575550; margin-top:6px; }
@@ -262,15 +364,24 @@ export function renderHtmlReport(packet: ProofPacket): string {
   .card { background:#fff; border:1px solid rgba(24,24,27,.1); border-radius:16px; overflow:hidden; margin-bottom:18px; }
   .card-head { padding:14px 18px; border-bottom:1px solid rgba(24,24,27,.08); display:flex; justify-content:space-between; align-items:center; gap:12px; }
   .route-title { font-size:14px; font-weight:700; }
-  .pill { font-size:11px; background:#F4F2EE; color:#575550; padding:2px 8px; border-radius:999px; margin-left:8px; }
+  .pill { font-size:11px; background:#F4F2EE; color:#575550; padding:2px 8px; border-radius:999px; margin-left:6px; }
+  .err-pill { background:rgba(185,28,28,.1); color:#B91C1C; }
   .badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; }
   .badge.ok { background:rgba(21,128,61,.11); color:#15803D; }
   .badge.err { background:rgba(185,28,28,.11); color:#B91C1C; }
+  .chain-strip { background:#FAF9F7; color:#575550; padding:8px 18px; font-size:11.5px; border-bottom:1px solid rgba(24,24,27,.06); }
+  .chain-strip code { font-size:11px; color:#141413; }
   .ok-strip { background:rgba(21,128,61,.07); color:#15803D; padding:10px 18px; font-size:12.5px; font-weight:500; border-bottom:1px solid rgba(24,24,27,.06); }
   .issue-box { background:rgba(185,28,28,.08); color:#B91C1C; padding:12px 18px; font-size:12px; font-family:"JetBrains Mono",monospace; border-bottom:1px solid rgba(185,28,28,.18); }
   .shots { display:grid; grid-template-columns:minmax(0,2.2fr) minmax(0,1fr); gap:16px; padding:18px; align-items:start; }
   figure { margin:0; }
   figcaption { font-size:11.5px; color:#575550; margin-bottom:6px; }
+  .fig-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .diff-tabs { display:inline-flex; gap:4px; }
+  .dtab { font-size:11px; border:1px solid rgba(24,24,27,.14); background:#fff; color:#575550; padding:2px 8px; border-radius:6px; cursor:pointer; }
+  .dtab.active { background:#141413; color:#fff; border-color:#141413; }
+  .warn-txt { color:#B45309; }
+  .ok-txt { color:#15803D; }
   img { width:100%; border-radius:10px; border:1px solid rgba(24,24,27,.12); display:block; }
   .finding { padding:12px 16px; border-bottom:1px solid rgba(24,24,27,.08); font-size:13px; }
   .finding:last-child { border-bottom:none; }
@@ -280,7 +391,7 @@ export function renderHtmlReport(packet: ProofPacket): string {
   .finding-detail { font-size:12px; color:#575550; margin-top:3px; }
   pre { background:#15171C; color:#EAE8E3; padding:10px 12px; border-radius:8px; font-size:11.5px; overflow-x:auto; margin:8px 0 0; }
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
-  th, td { text-align:left; padding:10px 16px; border-bottom:1px solid rgba(24,24,27,.08); }
+  th, td { text-align:left; padding:10px 16px; border-bottom:1px solid rgba(24,24,27,.08); vertical-align:top; }
   th { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:#8A867E; background:#FAF9F7; }
   .muted { padding:14px 18px; font-size:12.5px; color:#8A867E; }
   @media (max-width:860px) { .shots { grid-template-columns:1fr; } }
@@ -301,15 +412,30 @@ export function renderHtmlReport(packet: ProofPacket): string {
       <div class="verdict">${escHtml(packet.verdict)}</div>
     </header>
 
-    <h2>1. Live Browser Proof (Desktop &amp; Mobile Screenshots)</h2>
+    <h2>1. Live Browser Proof (AST Impact Graph · Before/After Visual Diff · Network Storms)</h2>
     ${routeCards || `<div class="card"><div class="muted">No UI routes audited.</div></div>`}
 
-    <h2>2. Live Unauthenticated Auth Boundary Probes</h2>
+    <h2>2. Live API Boundary Proofs (Auth · 500-Panic Fuzz · Cross-Tenant IDOR)</h2>
     <div class="card">${probesHtml}</div>
 
-    <h2>3. Deterministic Static &amp; Security Invariants</h2>
+    <h2>3. AST &amp; Deterministic Static Invariants</h2>
     <div class="card">${findingsHtml}</div>
   </div>
+  <script>
+    document.querySelectorAll('.diff-tabs').forEach(group => {
+      const img = document.getElementById(group.dataset.target);
+      if (!img) return;
+      group.querySelectorAll('.dtab').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const nextSrc = img.dataset[btn.dataset.src];
+          if (!nextSrc) return;
+          img.src = nextSrc;
+          group.querySelectorAll('.dtab').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+        });
+      });
+    });
+  </script>
 </body>
 </html>`;
 }
@@ -336,12 +462,29 @@ export function writeProofPacket(outDir: string, packet: ProofPacket): {
           desktop: {
             ...r.desktop,
             screenshotDataUrl: undefined,
+            visualDiff: r.desktop.visualDiff
+              ? {
+                  ...r.desktop.visualDiff,
+                  baseScreenshotDataUrl: undefined,
+                  diffScreenshotDataUrl: undefined,
+                }
+              : undefined,
             modalsTested: r.desktop.modalsTested.map((m) => ({
               ...m,
               screenshotDataUrl: undefined,
             })),
           },
-          mobile: { ...r.mobile, screenshotDataUrl: undefined },
+          mobile: {
+            ...r.mobile,
+            screenshotDataUrl: undefined,
+            visualDiff: r.mobile.visualDiff
+              ? {
+                  ...r.mobile.visualDiff,
+                  baseScreenshotDataUrl: undefined,
+                  diffScreenshotDataUrl: undefined,
+                }
+              : undefined,
+          },
         })),
       },
       null,

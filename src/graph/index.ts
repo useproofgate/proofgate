@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
 import type {
   DiffAnalysis,
@@ -5,21 +7,15 @@ import type {
   DiscoveredApiRoute,
   InvariantFinding,
   ProofGateConfig,
-} from "./types.js";
+} from "../types.js";
+import { isPublicApiPath, parseGoRouterSource } from "./goRouter.js";
+import { buildTsSemanticGraph, isTestFilePath } from "./tsGraph.js";
 
 function git(repoPath: string, args: string[]): string {
   return execFileSync("git", ["-C", repoPath, ...args], {
     encoding: "utf8",
     maxBuffer: 25 * 1024 * 1024,
   }).trimEnd();
-}
-
-function isTestFile(file: string): boolean {
-  return (
-    /(^|\/)(test|tests|__tests__|e2e)\//.test(file) ||
-    /\.(test|spec)\.(ts|tsx|js|jsx|mjs)$/.test(file) ||
-    /_test\.go$/.test(file)
-  );
 }
 
 function isLockOrGenerated(file: string): boolean {
@@ -29,76 +25,39 @@ function isLockOrGenerated(file: string): boolean {
   );
 }
 
-function isPublicRoutePath(p: string): boolean {
-  return (
-    p.includes("/public/") ||
-    p.includes("/webhooks/") ||
-    p.includes("/auth/") ||
-    p === "/healthz" ||
-    p === "/readyz"
-  );
-}
-
-export function inferUiRoutesFromFiles(files: DiffFileStat[]): string[] {
-  const routes = new Set<string>();
-  for (const f of files) {
-    const p = f.path;
-    // Next.js App Router: app/<route>/page.tsx
-    const nextApp = p.match(/(?:^|\/)app\/(.+)\/page\.(tsx|jsx|ts|js)$/);
-    if (nextApp) {
-      const seg = nextApp[1].replace(/\([^)]+\)\//g, "").replace(/\[[^\]]+\]/g, "");
-      if (!seg.includes(":")) routes.add("/" + seg.replace(/^\/+|\/+$/g, ""));
-      continue;
-    }
-    // React / TanStack screens: screens/<Name>Screen.tsx or screens/<section>/*.tsx
-    const screenNested = p.match(/(?:^|\/)screens\/([a-z0-9_-]+)\/[^/]+\.(tsx|jsx)$/i);
-    if (screenNested) {
-      const seg = screenNested[1].toLowerCase();
-      if (seg !== "login" && seg !== "auth") routes.add("/" + seg);
-      continue;
-    }
-    const screenDirect = p.match(/(?:^|\/)screens\/([A-Za-z0-9_-]+?)(?:Screen|Page|View)\.(tsx|jsx)$/);
-    if (screenDirect) {
-      const seg = screenDirect[1].toLowerCase();
-      if (seg !== "login" && seg !== "auth" && !seg.includes("hosted")) {
-        routes.add("/" + seg);
-      }
-      continue;
-    }
-    // Marketing site / SPA root edits
-    if (/(?:^|\/)site\/src\/.+\.(tsx|css)$/.test(p) || /(?:^|\/)src\/App\.tsx$/.test(p)) {
-      routes.add("/");
-    }
-  }
-  return Array.from(routes).sort();
-}
-
 const SECRET_RE =
   /\b(sk_live_[A-Za-z0-9]{12,}|sk_test_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|re_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/;
 const AUTH_GUARD_RE =
   /\b(authMiddleware|requireAuth|Authenticate\(|CheckAdminKey|RequireProxyAuth|withAuth)\b/;
-const GO_ROUTE_RE =
-  /\.\s*(Get|Post|Put|Patch|Delete)\(\s*"(\/api\/[^"]+)"/;
-const JS_ROUTE_RE =
-  /\.\s*(get|post|put|patch|delete)\(\s*["'`](\/api\/[^"'`]+)["'`]/;
 
-export function analyzeUnifiedDiff(
+export interface ParsedDiffHunks {
+  addedLinesByFile: Map<string, Set<number>>;
+  findings: InvariantFinding[];
+}
+
+/**
+ * Parses unified diff hunks to extract exact added line numbers per file
+ * plus structural diff-only invariants (removed auth guards, SQL interpolation, non-TS secrets).
+ */
+export function parseUnifiedDiffHunks(
   diffText: string,
   files: DiffFileStat[],
   config: ProofGateConfig = {}
-): { findings: InvariantFinding[]; changedApiRoutes: DiscoveredApiRoute[] } {
+): ParsedDiffHunks {
+  const addedLinesByFile = new Map<string, Set<number>>();
   const findings: InvariantFinding[] = [];
-  const apiRoutesMap = new Map<string, DiscoveredApiRoute>();
 
   let currentFile = "";
   let currentLine = 0;
   let hunkRemovedAuth: Array<{ file: string; line: number; text: string }> = [];
   let hunkAddedAuth = false;
 
+  const isTsLike = (f: string) => /\.(ts|tsx|js|jsx|mts|mjs)$/.test(f);
+
   const flushHunkAuth = () => {
     if (hunkRemovedAuth.length > 0 && !hunkAddedAuth) {
       for (const rem of hunkRemovedAuth) {
-        if (!isTestFile(rem.file)) {
+        if (!isTestFilePath(rem.file)) {
           findings.push({
             id: `auth-removed:${rem.file}:${rem.line}`,
             severity: "blocker",
@@ -143,62 +102,35 @@ export function analyzeUnifiedDiff(
 
     if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
       currentLine++;
-      const content = rawLine.slice(1);
-      if (AUTH_GUARD_RE.test(content)) {
-        hunkAddedAuth = true;
+      let set = addedLinesByFile.get(currentFile);
+      if (!set) {
+        set = new Set();
+        addedLinesByFile.set(currentFile, set);
       }
+      set.add(currentLine);
 
-      // Discover added/changed API routes for live unauthenticated 401 probing
-      const goRoute = content.match(GO_ROUTE_RE);
-      const jsRoute = !goRoute ? content.match(JS_ROUTE_RE) : null;
-      const routeMatch = goRoute || jsRoute;
-      if (routeMatch && !isTestFile(currentFile)) {
-        const method = routeMatch[1].toUpperCase();
-        const routePath = routeMatch[2];
-        const key = `${method} ${routePath}`;
-        if (!apiRoutesMap.has(key)) {
-          apiRoutesMap.set(key, {
-            method,
-            path: routePath,
+      const content = rawLine.slice(1);
+      if (AUTH_GUARD_RE.test(content)) hunkAddedAuth = true;
+      if (isTestFilePath(currentFile)) continue;
+
+      // Non-TS files (Go, Python, YAML, env, HTML): check hardcoded secrets
+      if (!isTsLike(currentFile)) {
+        const secretMatch = content.match(SECRET_RE);
+        if (secretMatch && !/example|placeholder|visual_check|dummy|fake/i.test(content)) {
+          findings.push({
+            id: `secret:${currentFile}:${currentLine}`,
+            severity: "blocker",
+            category: "security",
             file: currentFile,
             line: currentLine,
-            likelyProtected: !isPublicRoutePath(routePath),
+            title: "Potential hardcoded credential or API key",
+            detail: "Detected a live/test credential prefix committed directly in source code.",
+            snippet: content.trim().slice(0, 120),
           });
         }
       }
 
-      if (isTestFile(currentFile)) continue;
-
-      // 1. Hardcoded secret/key detection
-      const secretMatch = content.match(SECRET_RE);
-      if (secretMatch && !/example|placeholder|visual_check|dummy|fake/i.test(content)) {
-        findings.push({
-          id: `secret:${currentFile}:${currentLine}`,
-          severity: "blocker",
-          category: "security",
-          file: currentFile,
-          line: currentLine,
-          title: "Potential hardcoded credential or API key",
-          detail: "Detected a live/test credential prefix committed directly in source code.",
-          snippet: content.trim().slice(0, 120),
-        });
-      }
-
-      // 2. Dangerous HTML / eval injection
-      if (/\bdangerouslySetInnerHTML\b|\binnerHTML\s*=|\beval\s*\(/.test(content)) {
-        findings.push({
-          id: `xss-eval:${currentFile}:${currentLine}`,
-          severity: "blocker",
-          category: "security",
-          file: currentFile,
-          line: currentLine,
-          title: "Unsafe HTML injection or dynamic eval introduced",
-          detail: "Avoid dangerouslySetInnerHTML, innerHTML assignments, or eval() in application code.",
-          snippet: content.trim().slice(0, 120),
-        });
-      }
-
-      // 3. Potential SQL string interpolation in Go/TS
+      // SQL string interpolation in Go/Python/etc.
       if (
         /fmt\.Sprintf\(\s*["'`]\s*(SELECT|INSERT|UPDATE|DELETE)\b.*%s/i.test(content) &&
         !/ORDER BY|LIMIT|SET LOCAL/i.test(content)
@@ -215,30 +147,16 @@ export function analyzeUnifiedDiff(
         });
       }
 
-      // 4. Suppressed type/lint checks
-      if (/@ts-ignore|@ts-nocheck|--no-verify/.test(content)) {
+      // --no-verify hook bypass in scripts/workflows
+      if (/--no-verify\b/.test(content)) {
         findings.push({
-          id: `suppress:${currentFile}:${currentLine}`,
+          id: `hook-bypass:${currentFile}:${currentLine}`,
           severity: "warning",
           category: "hygiene",
           file: currentFile,
           line: currentLine,
-          title: "Type check or git hook suppression added",
-          detail: "AI agents often silence type errors with @ts-ignore instead of fixing the contract.",
-          snippet: content.trim().slice(0, 120),
-        });
-      }
-
-      // 5. mailto: links in UI
-      if (!config.allowMailto && /mailto:/i.test(content) && /\.(tsx|jsx|html)$/.test(currentFile)) {
-        findings.push({
-          id: `mailto:${currentFile}:${currentLine}`,
-          severity: "warning",
-          category: "hygiene",
-          file: currentFile,
-          line: currentLine,
-          title: "mailto: link added in UI",
-          detail: "Prefer an inline Contact modal backed by an API endpoint instead of raw mailto: links.",
+          title: "Git hook bypass (--no-verify) added",
+          detail: "Avoid skipping pre-commit or pre-push verification hooks.",
           snippet: content.trim().slice(0, 120),
         });
       }
@@ -251,7 +169,6 @@ export function analyzeUnifiedDiff(
   }
   flushHunkAuth();
 
-  // PR blast radius / AI-slop size warning
   const maxLines = config.maxPrLines ?? 800;
   const nonLockAdded = files
     .filter((f) => !isLockOrGenerated(f.path))
@@ -267,13 +184,16 @@ export function analyzeUnifiedDiff(
     });
   }
 
-  return {
-    findings,
-    changedApiRoutes: Array.from(apiRoutesMap.values()),
-  };
+  return { addedLinesByFile, findings };
 }
 
-export function analyzeRepoDiff(
+/**
+ * Full semantic diff analyzer:
+ * 1. Git diff stats & added-line maps (`base..head` or `WORKTREE`)
+ * 2. TypeScript Compiler API reverse import graph + AST security checks
+ * 3. Lexical scope-aware Go router parser (resolving nested `r.Route` prefixes + auth middleware scope)
+ */
+export function analyzeSemanticRepoDiff(
   repoPath: string,
   baseRef: string,
   headRef: string,
@@ -318,8 +238,67 @@ export function analyzeRepoDiff(
   }
 
   const unifiedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
-  const { findings, changedApiRoutes } = analyzeUnifiedDiff(unifiedDiff, files, config);
-  const inferredUiRoutes = inferUiRoutesFromFiles(files);
+  const { addedLinesByFile, findings } = parseUnifiedDiffHunks(unifiedDiff, files, config);
+
+  const changedFilePaths = files.filter((f) => f.status !== "D").map((f) => f.path);
+
+  // 1. TS/TSX/JS AST Semantic Graph
+  const tsGraph = buildTsSemanticGraph(repoPath, changedFilePaths, addedLinesByFile, Boolean(config.allowMailto));
+  findings.push(...tsGraph.astFindings);
+
+  // 2. Scope-aware Go Router Parser (reads actual file content at headRef or worktree)
+  const apiRoutesMap = new Map<string, DiscoveredApiRoute>();
+  for (const r of tsGraph.discoveredApiRoutes) {
+    apiRoutesMap.set(`${r.method} ${r.path}`, r);
+  }
+
+  for (const fileRel of changedFilePaths) {
+    if (!fileRel.endsWith(".go") || isTestFilePath(fileRel)) continue;
+    const addedLines = addedLinesByFile.get(fileRel);
+    if (!addedLines || addedLines.size === 0) continue;
+
+    let sourceText = "";
+    try {
+      sourceText = isWorktree
+        ? fs.readFileSync(path.join(repoPath, fileRel), "utf8")
+        : git(repoPath, ["show", `${headRef}:${fileRel}`]);
+    } catch {
+      continue;
+    }
+
+    const parsed = parseGoRouterSource(sourceText, fileRel);
+    for (const route of parsed.routes) {
+      if (!addedLines.has(route.line)) continue;
+      const key = `${route.method} ${route.path}`;
+      if (!apiRoutesMap.has(key)) {
+        apiRoutesMap.set(key, route);
+      }
+      // Structural warning: newly added non-public API route registered outside any auth middleware
+      // in a router file that uses auth middleware elsewhere!
+      if (
+        parsed.fileUsesAuthMiddleware &&
+        route.likelyProtected &&
+        route.authMiddlewareInScope === false &&
+        !route.path.includes("/portal/") &&
+        !route.path.includes("/runner/")
+      ) {
+        findings.push({
+          id: `go-unprotected-route:${fileRel}:${route.line}`,
+          severity: "warning",
+          category: "auth",
+          file: fileRel,
+          line: route.line,
+          title: `API route registered outside auth middleware scope (${route.method} ${route.path})`,
+          detail:
+            "This route was added outside an auth middleware group in a router that uses auth elsewhere. Confirm token auth is enforced inside the handler or move it into the authenticated group.",
+          snippet: `${route.method} ${route.path}`,
+        });
+      }
+    }
+  }
+
+  // Deduplicate findings by id
+  const dedupFindings = Array.from(new Map(findings.map((f) => [f.id, f])).values());
 
   return {
     repoPath,
@@ -330,8 +309,9 @@ export function analyzeRepoDiff(
     files,
     totalAdded,
     totalRemoved,
-    inferredUiRoutes,
-    changedApiRoutes,
-    findings,
+    inferredUiRoutes: tsGraph.routeImpacts.map((r) => r.route),
+    routeImpacts: tsGraph.routeImpacts,
+    changedApiRoutes: Array.from(apiRoutesMap.values()).filter((r) => !isPublicApiPath(r.path) || true),
+    findings: dedupFindings,
   };
 }

@@ -1,13 +1,19 @@
 # ProofGate
 
-Deterministic **PR Proof-of-Work CLI** for AI-generated code.
+Deterministic **PR Proof-of-Work Engine** for AI-generated code.
 
-Before a human spends 20 minutes reviewing a 1,500-line AI PR, `proofgate check` inspects the git diff, verifies changed protected API routes reject unauthenticated traffic (`401/403`), drives every affected UI route in real headless Chromium across Desktop (`1440×900`) and Mobile (`390×844`), and outputs:
-
-1. **`PROOF_PACKET.md`** — concise pass/warn/block summary ready for a GitHub PR comment
-2. **`proof-packet.html`** — self-contained visual proof packet with embedded Desktop, Mobile, and Modal screenshots
-3. **`proof-packet.json`** — machine-readable evidence
-4. **Optional `.spec.ts`** (`--emit-playwright`) — zero-lock-in `@playwright/test` regression suite
+Before a human spends 20 minutes reviewing a large AI-authored PR, `proofgate check`:
+1. **Builds an AST Semantic Change Graph** (TypeScript Compiler API + brace-scoped Go router parser) tracing edited components up their reverse import graph to exact owning UI routes, resolving nested API prefixes (`r.Route("/api/v1/portal", ...)`), and checking AST-level security invariants.
+2. **Proves API Boundaries Live:**
+   - Unauthenticated `401/403` enforcement on every changed protected endpoint
+   - Malformed-JSON & wrong-type fuzzing proving clean `4xx` responses with zero `500` panics or leaked stack traces
+   - Cross-tenant IDOR isolation (`User A` vs `User B` session cookies)
+3. **Verifies Affected UI Routes in Headless Chromium** across Desktop (`1440×900`) & Mobile (`390×844`):
+   - Optional **Before-vs-After pixel diffing** (`--base-url`) with interactive After / Before / Diff Mask toggles
+   - **Network Storm / Infinite Polling Detector** (flags runaway `useEffect` / polling loops)
+   - Console/page/network errors, overflow, tap targets, tabs, and modal layout checks
+   - Automatic **replayable Playwright `.zip` trace** + exact **`curl` repro** on failures
+4. **Outputs `PROOF_PACKET.md`, self-contained `proof-packet.html`, `proof-packet.json`, and optional portable `.spec.ts`.**
 
 ## Quick Start
 
@@ -15,48 +21,18 @@ Before a human spends 20 minutes reviewing a 1,500-line AI PR, `proofgate check`
 npm install
 npm run build
 
-# Verify a git commit range or branch against a running local or preview app
 node dist/cli.js check \
   --repo /path/to/repo \
   --base main \
   --head HEAD \
   --url http://127.0.0.1:4400 \
-  --login-email you@example.com \
+  --base-url http://127.0.0.1:4401 \
+  --login-email dev@example.com \
   --out ./proofgate-report \
   --emit-playwright ./e2e/proofgate-generated.spec.ts
 ```
 
-To verify uncommitted local edits before committing:
-
-```bash
-node dist/cli.js check --repo . --base HEAD --head WORKTREE --url http://127.0.0.1:3000
-```
-
-Exit codes:
-- `0` — `PASS` or `WARN`
-- `1` — `BLOCK` (static security/auth blocker, unauthenticated API auth failure, or live browser error/overflow/HTTP ≥400)
-- `2` — CLI/configuration error
-
-## Optional `proofgate.json`
-
-Place `proofgate.json` in your repo root (or pass `--config`):
-
-```json
-{
-  "routes": ["/", "/datasets", "/customers", "/settings"],
-  "login": {
-    "url": "/",
-    "email": "dev@example.com"
-  },
-  "unauthenticatedProbes": [
-    { "method": "GET", "path": "/api/v1/datasets", "expectStatus": 401 }
-  ],
-  "allowHttpErrors": [
-    { "status": 401, "pathContains": "/api/v1/me" }
-  ],
-  "maxPrLines": 800
-}
-```
+Exit codes: `0` (`PASS`/`WARN`), `1` (`BLOCK`), `2` (CLI error).
 
 ## Development
 

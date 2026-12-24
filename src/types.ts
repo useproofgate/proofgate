@@ -1,5 +1,4 @@
 export type Severity = "blocker" | "warning" | "info";
-export type Verdict = "PASS" | "WARN" | "BLOCK";
 
 export interface DiffFileStat {
   path: string;
@@ -11,7 +10,7 @@ export interface DiffFileStat {
 export interface InvariantFinding {
   id: string;
   severity: Severity;
-  category: "security" | "auth" | "hygiene" | "architecture" | "scope";
+  category: "security" | "auth" | "hygiene" | "scope" | "runtime";
   file: string;
   line?: number;
   title: string;
@@ -25,6 +24,16 @@ export interface DiscoveredApiRoute {
   file: string;
   line: number;
   likelyProtected: boolean;
+  authMiddlewareInScope?: boolean;
+  framework?: "go-chi" | "express-hono" | "nextjs" | "unknown";
+}
+
+export interface RouteImpact {
+  route: string;
+  source: "ast-graph" | "config" | "default";
+  /** Shortest import chains from changed source file(s) to this route. */
+  impactChains: string[][];
+  changedFiles: string[];
 }
 
 export interface DiffAnalysis {
@@ -37,6 +46,7 @@ export interface DiffAnalysis {
   totalAdded: number;
   totalRemoved: number;
   inferredUiRoutes: string[];
+  routeImpacts: RouteImpact[];
   changedApiRoutes: DiscoveredApiRoute[];
   findings: InvariantFinding[];
 }
@@ -48,6 +58,30 @@ export interface AuthProbeResult {
   status: number;
   passed: boolean;
   note: string;
+  curlRepro?: string;
+}
+
+export interface FuzzProbeResult {
+  method: string;
+  path: string;
+  url: string;
+  payloadLabel: string;
+  status: number;
+  passed: boolean;
+  leakedStackTrace: boolean;
+  note: string;
+  curlRepro?: string;
+}
+
+export interface IdorProbeResult {
+  method: string;
+  path: string;
+  url: string;
+  ownerStatus: number;
+  secondUserStatus: number;
+  passed: boolean;
+  note: string;
+  curlRepro?: string;
 }
 
 export interface NetworkIssue {
@@ -55,6 +89,13 @@ export interface NetworkIssue {
   url: string;
   status: number;
   bodyPreview?: string;
+}
+
+export interface NetworkStormIssue {
+  method: string;
+  pathname: string;
+  count: number;
+  windowMs: number;
 }
 
 export interface ModalCheckResult {
@@ -65,6 +106,17 @@ export interface ModalCheckResult {
   issues: string[];
   screenshotPath?: string;
   screenshotDataUrl?: string;
+}
+
+export interface VisualDiffResult {
+  diffPixels: number;
+  totalPixels: number;
+  diffPercent: number;
+  changed: boolean;
+  baseScreenshotPath: string;
+  baseScreenshotDataUrl?: string;
+  diffScreenshotPath: string;
+  diffScreenshotDataUrl?: string;
 }
 
 export interface ViewportAuditResult {
@@ -81,46 +133,72 @@ export interface ViewportAuditResult {
   consoleErrors: string[];
   pageErrors: string[];
   networkIssues: NetworkIssue[];
+  networkStorms: NetworkStormIssue[];
   tabsTested: string[];
   modalsTested: ModalCheckResult[];
   screenshotPath: string;
-  screenshotDataUrl: string;
+  screenshotDataUrl?: string;
+  visualDiff?: VisualDiffResult;
   passed: boolean;
 }
 
 export interface RouteVerification {
   route: string;
-  source: "diff-inferred" | "config" | "default";
+  source: "ast-graph" | "config" | "default";
+  impactChains: string[][];
   desktop: ViewportAuditResult;
   mobile: ViewportAuditResult;
+  tracePath?: string;
   passed: boolean;
+}
+
+export type Verdict = "PASS" | "WARN" | "BLOCK";
+
+export interface ProofPacket {
+  generatedAt: string;
+  baseUrl: string;
+  compareBaseUrl?: string;
+  durationMs: number;
+  verdict: Verdict;
+  summary: string;
+  diff: DiffAnalysis;
+  authProbes: AuthProbeResult[];
+  fuzzProbes: FuzzProbeResult[];
+  idorProbes: IdorProbeResult[];
+  routes: RouteVerification[];
+  emittedSpecPath?: string;
+}
+
+export interface LoginConfig {
+  url?: string;
+  email?: string;
+  emailSelector?: string;
+  password?: string;
+  passwordSelector?: string;
+  submitLabel?: string;
+  waitForSelector?: string;
 }
 
 export interface ProofGateConfig {
   routes?: string[];
-  login?: {
-    url?: string;
-    emailSelector?: string;
-    email?: string;
-    passwordSelector?: string;
-    password?: string;
-    submitLabel?: string;
-    waitForSelector?: string;
-  };
-  allowHttpErrors?: Array<{ status: number; pathContains: string }>;
+  baseUrl?: string;
+  login?: LoginConfig;
+  secondLogin?: LoginConfig;
+  unauthenticatedProbes?: Array<{
+    method?: string;
+    path: string;
+    expectStatus?: number;
+  }>;
+  idorProbes?: Array<{
+    method?: string;
+    /** Path that belongs to primary user (e.g. /api/v1/orders/ord_123) */
+    path: string;
+  }>;
+  allowHttpErrors?: Array<{
+    status: number;
+    pathContains: string;
+  }>;
   allowMailto?: boolean;
   maxPrLines?: number;
-  unauthenticatedProbes?: Array<{ method?: string; path: string; expectStatus?: number }>;
-}
-
-export interface ProofPacket {
-  generatedAt: string;
-  verdict: Verdict;
-  summary: string;
-  baseUrl: string;
-  durationMs: number;
-  diff: DiffAnalysis;
-  authProbes: AuthProbeResult[];
-  routes: RouteVerification[];
-  emittedSpecPath?: string;
+  stormThreshold?: number;
 }
