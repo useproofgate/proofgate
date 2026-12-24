@@ -90,7 +90,10 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
   const failedIdorProbes = packet.idorProbes.filter((p) => !p.passed).length;
   const failedMoneyPaths = (packet.moneyPaths ?? []).filter((m) => !m.passed).length;
   const failedRoutes = packet.routes.filter((r) => !r.passed).length;
-  const failedMutations = packet.mutations && !packet.mutations.passed ? packet.mutations.mutantsSurvived : 0;
+  const failedMutations =
+    packet.mutations && !packet.mutations.passed
+      ? Math.max(1, packet.mutations.mutantsSurvived + (packet.mutations.mutantsErrored ?? 0))
+      : 0;
   const failedMigrations = (packet.migrationDryRuns ?? []).filter((m) => !m.passed).length;
   const modalWarnings = packet.routes.reduce(
     (sum, r) => sum + r.desktop.modalsTested.filter((m) => m.issues.length > 0).length,
@@ -187,7 +190,10 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
  * Strictly honest: never claims screens matched baseline if no baseline was compared,
  * and never claims runtime checks passed if 0 runtime checks ran.
  */
-export function renderTriageSummary(packet: ProofPacket): string {
+export function renderTriageSummary(
+  packet: ProofPacket,
+  opts: { uploadPending?: boolean } = {}
+): string {
   const brokenCount =
     packet.routes.filter((r) => !r.passed).length +
     (packet.moneyPaths ?? []).filter((m) => !m.passed).length +
@@ -235,7 +241,9 @@ export function renderTriageSummary(packet: ProofPacket): string {
   if (packet.routes.length === 0) {
     signal3 = "SKIPPED — no browser routes captured";
   } else if (!anyBaselineCompared) {
-    signal3 = `NO BASELINE — ${packet.routes.length} route(s) captured (pass --base-url or --upload to diff vs main)`;
+    signal3 = opts.uploadPending
+      ? `UPLOADING — ${packet.routes.length} route(s) captured (diffing vs main in Cloud)`
+      : `NO BASELINE — ${packet.routes.length} route(s) captured (pass --base-url or --upload to diff vs main)`;
   } else if (changedScreens.length === 0) {
     signal3 = "NONE — all verified screens matched baseline";
   } else {

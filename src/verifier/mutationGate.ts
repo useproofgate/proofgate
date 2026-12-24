@@ -342,6 +342,24 @@ export function runChangedLineMutationGate(opts: {
     const mutated = original.slice(0, mut.start) + mut.after + original.slice(mut.end);
     const started = Date.now();
     let status: MutantOutcome["status"];
+    let restored = false;
+
+    const restoreOnce = () => {
+      if (!restored) {
+        restored = true;
+        try {
+          fs.writeFileSync(abs, original, "utf8");
+        } catch {
+          // best-effort restore on signal
+        }
+      }
+    };
+    const onSignal = (sig: NodeJS.Signals) => {
+      restoreOnce();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
 
     try {
       fs.writeFileSync(abs, mutated, "utf8");
@@ -362,6 +380,16 @@ export function runChangedLineMutationGate(opts: {
       } else if (testOutcome === "error") {
         status = "error";
         errored++;
+        findings.push({
+          id: `mutation:runner-error:${mut.file}:${mut.line}:${mut.id}`,
+          severity: "blocker",
+          category: "mutation",
+          file: mut.file,
+          line: mut.line,
+          title: `Mutation Gate runner error/timeout while testing "${mut.before}" → "${mut.after}"`,
+          detail: `Test command "${testCommand}" crashed or timed out during mutation testing; runner errors are never counted as killed mutants.`,
+          snippet: `${mut.before}  ==>  ${mut.after}`,
+        });
       } else {
         status = "killed";
         killed++;
@@ -369,9 +397,19 @@ export function runChangedLineMutationGate(opts: {
     } catch {
       status = "error";
       errored++;
+      findings.push({
+        id: `mutation:runner-error:${mut.file}:${mut.line}:${mut.id}`,
+        severity: "blocker",
+        category: "mutation",
+        file: mut.file,
+        line: mut.line,
+        title: `Mutation Gate runner exception at ${mut.file}:${mut.line}`,
+        detail: `Unexpected error executing "${testCommand}" during mutation gate.`,
+      });
     } finally {
-      // ALWAYS restore original file byte-for-byte
-      fs.writeFileSync(abs, original, "utf8");
+      restoreOnce();
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
     }
 
     outcomes.push({
@@ -397,7 +435,7 @@ export function runChangedLineMutationGate(opts: {
       mutantsSurvived: survived,
       mutantsErrored: errored,
       killRatePct,
-      passed: survived === 0,
+      passed: survived === 0 && errored === 0 && evaluated > 0,
       outcomes,
     },
     findings,

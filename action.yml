@@ -100,8 +100,9 @@ runs:
         if [ -n "$GITHUB_TOKEN" ] && [ -n "${{ github.event.pull_request.number }}" ]; then
           ARGS+=(--post-pr-comment --artifact-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
         fi
-        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
-        echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+        EXIT_CODE=0
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}" || EXIT_CODE=$?
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
     - name: Upload Visual Proof Packet & Failure Traces
       if: always()

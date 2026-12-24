@@ -120,6 +120,7 @@ export async function uploadProofPacketToCloud(
           mutants_generated: packet.mutations.mutantsGenerated,
           mutants_killed: packet.mutations.mutantsKilled,
           mutants_survived: packet.mutations.mutantsSurvived,
+          mutants_errored: packet.mutations.mutantsErrored ?? 0,
           kill_rate_pct: packet.mutations.killRatePct,
           passed: packet.mutations.passed,
         }
@@ -144,7 +145,12 @@ export async function uploadProofPacketToCloud(
       mobile_overflow_px: r.mobile.horizontalOverflowPx,
       console_errors: [...r.desktop.consoleErrors, ...r.mobile.consoleErrors],
       network_issues: [...r.desktop.networkIssues, ...r.mobile.networkIssues],
-      network_storms: [...r.desktop.networkStorms, ...r.mobile.networkStorms],
+      network_storms: [...r.desktop.networkStorms, ...r.mobile.networkStorms].map((s) => ({
+        method: s.method,
+        pathname: s.pathname,
+        count: s.count,
+        window_ms: s.windowMs,
+      })),
       head_desktop_base64: readFileAsBase64(r.desktop.screenshotPath),
       head_mobile_base64: readFileAsBase64(r.mobile.screenshotPath),
       trace_zip_base64: readFileAsBase64(r.tracePath),

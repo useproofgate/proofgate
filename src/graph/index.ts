@@ -12,7 +12,7 @@ import type {
 } from "../types.js";
 import { analyzeAntiCheat } from "./antiCheat.js";
 import { loadTrustedBasePolicy } from "./basePolicy.js";
-import { isPublicApiPath, parseGoRouterSource } from "./goRouter.js";
+import { parseGoRouterSource } from "./goRouter.js";
 import { evaluatePinnedInvariants } from "./pinnedInvariants.js";
 import { redactSecrets, SECRET_RE } from "./redact.js";
 import { analyzeSqlMigrationSafety, isMigrationFile } from "./sqlMigration.js";
@@ -235,7 +235,14 @@ function buildSyntheticDiffForUntracked(repoPath: string, untracked: string[]): 
 export function getRepoUnifiedDiff(repoPath: string, baseRef: string, headRef: string): string {
   const isWorktree = headRef.toUpperCase() === "WORKTREE";
   const diffRangeArgs = isWorktree ? [baseRef] : [`${baseRef}..${headRef}`];
-  const trackedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
+  const trackedDiff = git(repoPath, [
+    "diff",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-U3",
+    ...diffRangeArgs,
+  ]);
   if (!isWorktree) return trackedDiff;
   const untracked = listUntrackedFiles(repoPath);
   if (untracked.length === 0) return trackedDiff;
@@ -262,7 +269,7 @@ export function analyzeSemanticRepoDiff(
   const headCommit = isWorktree ? "worktree" : git(repoPath, ["rev-parse", "--short", headRef]);
   const diffRangeArgs = isWorktree ? [baseRef] : [`${baseRef}..${headRef}`];
 
-  const statusLines = git(repoPath, ["diff", "--name-status", ...diffRangeArgs])
+  const statusLines = git(repoPath, ["diff", "--no-ext-diff", "--name-status", ...diffRangeArgs])
     .split("\n")
     .filter(Boolean);
   const statusMap = new Map<string, "A" | "M" | "D" | "R">();
@@ -273,7 +280,7 @@ export function analyzeSemanticRepoDiff(
     if (file) statusMap.set(file, code);
   }
 
-  const numstatLines = git(repoPath, ["diff", "--numstat", ...diffRangeArgs])
+  const numstatLines = git(repoPath, ["diff", "--no-ext-diff", "--numstat", ...diffRangeArgs])
     .split("\n")
     .filter(Boolean);
   const files: DiffFileStat[] = [];
@@ -475,7 +482,7 @@ export function analyzeSemanticRepoDiff(
       for (const node of chain) coveredFiles.add(node);
     }
   }
-  const changedApiRoutes = Array.from(apiRoutesMap.values()).filter((r) => !isPublicApiPath(r.path) || true);
+  const changedApiRoutes = Array.from(apiRoutesMap.values());
   for (const r of changedApiRoutes) coveredFiles.add(r.file);
 
   const unverifiedFiles: UnverifiedFile[] = [];

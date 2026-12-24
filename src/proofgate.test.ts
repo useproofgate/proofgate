@@ -783,6 +783,19 @@ it("charges", () => {
       expect(nested.result.passed).toBe(false);
       expect(nested.result.mutantsSurvived).toBeGreaterThanOrEqual(1);
       expect(fs.readFileSync(srcPath, "utf8")).toBe(nestedSrc);
+
+      // 4. Mutant runner timeout/error MUST fail closed (passed=false + blocker finding), never false PASS!
+      let runnerCalls = 0;
+      const errored = runChangedLineMutationGate({
+        repoPath: tmpRepo,
+        addedLinesByFile: added,
+        testCommand: "fake-timeout",
+        runTestFn: () => (runnerCalls++ === 0 ? "pass" : "error"),
+      });
+      expect(errored.result.passed).toBe(false);
+      expect(errored.result.mutantsErrored).toBeGreaterThanOrEqual(1);
+      expect(errored.findings.some((f) => f.id.startsWith("mutation:runner-error:") && f.severity === "blocker")).toBe(true);
+      expect(fs.readFileSync(srcPath, "utf8")).toBe(nestedSrc);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
@@ -873,7 +886,24 @@ it("charges", () => {
         pgUrl,
       });
       expect(badNotNull.results[0].passed).toBe(false);
+      expect(badNotNull.results[0].backwardCompatStatus).toBe("not_run");
       expect(badNotNull.findings[0].severity).toBe("blocker");
+
+      // Case 2b: Explicit `public.` schema qualifier MUST be refused so real tables can never be touched!
+      fs.writeFileSync(
+        path.join(tmpRepo, "migrations/00003b_public_escape.sql"),
+        "-- +goose Up\nDROP TABLE IF EXISTS public.orgs;\n"
+      );
+      const badPublic = runPostgresMigrationDryRun({
+        repoPath: tmpRepo,
+        baseRef: "HEAD",
+        headRef: "WORKTREE",
+        changedSqlFiles: ["migrations/00003b_public_escape.sql"],
+        pgUrl,
+      });
+      expect(badPublic.results[0].passed).toBe(false);
+      expect(badPublic.results[0].error).toContain("public.");
+      expect(badPublic.findings[0].severity).toBe("blocker");
 
       // Case 3: DROP COLUMN -> FAILS rolling-deploy backward-compatibility check!
       fs.writeFileSync(

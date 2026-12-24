@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fetchCloudInvariants, renderHostedThumbnailsMarkdown, uploadCanaryToCloud, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
+import { loadTrustedBasePolicy } from "./graph/basePolicy.js";
 import { analyzeSemanticRepoDiff, getRepoUnifiedDiff, parseUnifiedDiffHunks } from "./graph/index.js";
 import { loadPinnedInvariants, pinInvariant, removePinnedInvariant } from "./graph/pinnedInvariants.js";
 import { verifyAddedDependencies } from "./graph/supplyChain.js";
@@ -244,9 +245,9 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       console.log(`  Pre-push hook:   ${res.hookPath} (${hookStatus})`);
     }
     console.log(`\nAutonomous Agent Loop:`);
-    console.log(`  1. Register MCP server (Claude Code):  claude mcp add proofgate -- npx proofgate mcp`);
-    console.log(`  2. Run pre-push check locally:         proofgate check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
-    console.log(`  3. Deeper checks (optional):           proofgate check --head WORKTREE --mutate --pg-url "$DATABASE_URL"`);
+    console.log(`  1. Register MCP server (Claude Code):  claude mcp add proofgate -- npx @proofgate/cli mcp`);
+    console.log(`  2. Run pre-push check locally:         npx @proofgate/cli check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
+    console.log(`  3. Deeper checks (optional):           npx @proofgate/cli check --head WORKTREE --mutate --pg-url "$PROOFGATE_DRY_RUN_DB_URL"`);
     return null;
   }
 
@@ -332,7 +333,10 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       }
     }
     const token = opts.token || process.env.PROOFGATE_TOKEN || "";
-    if (opts.upload && token) {
+    if (opts.upload) {
+      if (!token) {
+        throw new Error("--upload requires --token or PROOFGATE_TOKEN");
+      }
       const cloudUrl = opts.cloudUrl || process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
       const up = await uploadCanaryToCloud(canary, { cloudUrl, token });
       console.log(`  Uploaded canary ${up.canary_id} (${up.verdict}) to ${cloudUrl}`);
@@ -347,7 +351,13 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     throw new Error(`Unknown command "${cmd}". Run: proofgate --help`);
   }
 
-  const config = loadConfig(opts.repo, opts.configPath);
+  // Anchor policy to baseRef (never let HEAD proofgate.json silently override base-SHA rules!)
+  const cliOverrides: ProofGateConfig = {};
+  if (opts.configPath) {
+    Object.assign(cliOverrides, loadConfig(opts.repo, opts.configPath));
+  }
+  const basePolicy = loadTrustedBasePolicy(opts.repo, opts.base, opts.head, cliOverrides);
+  const config: ProofGateConfig = { ...basePolicy.trustedConfig };
   if (opts.loginEmail) {
     config.login = {
       ...(config.login ?? {}),
@@ -374,7 +384,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   if (opts.format !== "agent-json") {
     console.log(`Building AST Semantic Change Graph (${opts.base}..${opts.head}) in ${opts.repo}...`);
   }
-  const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, config, cloudInvariants);
+  const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, cliOverrides, cloudInvariants);
   const unifiedDiff = getRepoUnifiedDiff(opts.repo, opts.base, opts.head);
 
   // Live Dependency & Slopsquatting Supply-Chain Verifier (npm / PyPI / Go proxy)
@@ -413,8 +423,14 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       }
       if (opts.format !== "agent-json") {
         for (const r of dryRun.results) {
+          const compatLabel =
+            r.backwardCompatStatus === "not_run"
+              ? "not run"
+              : r.backwardCompatPassed
+              ? "OK"
+              : "FAILED";
           console.log(
-            `  Postgres Dry-Run [${r.passed ? "PASS" : "FAIL"}]: ${r.file} (seeded ${r.rowsSeeded} table(s), backward-compat: ${r.backwardCompatPassed ? "OK" : "FAILED"}${r.error ? ` — ${r.error}` : ""})`
+            `  Postgres Dry-Run [${r.passed ? "PASS" : "FAIL"}]: ${r.file} (seeded ${r.rowsSeeded} table(s), backward-compat: ${compatLabel}${r.error ? ` — ${r.error}` : ""})`
           );
         }
       }
@@ -547,7 +563,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
   if (opts.format === "agent-json") {
     console.log(JSON.stringify(formatAgentJson(packet), null, 2));
   } else {
-    console.log(renderTriageSummary(packet));
+    console.log(renderTriageSummary(packet, { uploadPending: opts.upload }));
     console.log(`\nProofGate Verdict: ${verdict}`);
     console.log(`  ${summary}`);
     console.log(`  Markdown Report:     ${out.markdownPath}`);

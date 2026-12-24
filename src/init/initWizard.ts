@@ -149,7 +149,7 @@ set -euo pipefail
 # and honestly reports UNVERIFIED runtime checks.
 BASE_REF="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo 'HEAD~1')"
 TARGET_URL="\${PROOFGATE_URL:-http://127.0.0.1:${defaultPort}}"
-PG_BIN="npx --yes proofgate"
+PG_BIN="npx --yes @proofgate/cli"
 if command -v proofgate >/dev/null 2>&1; then
   PG_BIN="proofgate"
 fi
@@ -195,23 +195,37 @@ export function runInitWizard(
       fs.writeFileSync(hookPath, renderPrePushHook(detection), { encoding: "utf8", mode: 0o755 });
       hookWritten = true;
     }
-    // Activate core.hooksPath automatically inside git repos when no custom hooksPath is configured
+    // Activate core.hooksPath automatically inside git repos ONLY when no custom hooksPath
+    // and no existing active non-sample hooks exist in .git/hooks (avoids displacing Husky / Git LFS / pre-commit).
     if (fs.existsSync(path.join(repoPath, ".git"))) {
+      const gitHooksDir = path.join(repoPath, ".git", "hooks");
+      let hasExistingHooks = false;
       try {
-        const existingHooksPath = execFileSync("git", ["-C", repoPath, "config", "--local", "--get", "core.hooksPath"], {
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (!existingHooksPath || existingHooksPath === ".githooks") {
-          execFileSync("git", ["-C", repoPath, "config", "--local", "core.hooksPath", ".githooks"], { stdio: "ignore" });
-          hookActivated = true;
+        if (fs.existsSync(gitHooksDir)) {
+          hasExistingHooks = fs
+            .readdirSync(gitHooksDir)
+            .some((name) => !name.endsWith(".sample") && !name.startsWith("."));
         }
       } catch {
+        hasExistingHooks = false;
+      }
+      if (!hasExistingHooks) {
         try {
-          execFileSync("git", ["-C", repoPath, "config", "--local", "core.hooksPath", ".githooks"], { stdio: "ignore" });
-          hookActivated = true;
+          const existingHooksPath = execFileSync("git", ["-C", repoPath, "config", "--local", "--get", "core.hooksPath"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          }).trim();
+          if (!existingHooksPath || existingHooksPath === ".githooks") {
+            execFileSync("git", ["-C", repoPath, "config", "--local", "core.hooksPath", ".githooks"], { stdio: "ignore" });
+            hookActivated = true;
+          }
         } catch {
-          // ignore non-writable git config
+          try {
+            execFileSync("git", ["-C", repoPath, "config", "--local", "core.hooksPath", ".githooks"], { stdio: "ignore" });
+            hookActivated = true;
+          } catch {
+            // ignore non-writable git config
+          }
         }
       }
     }

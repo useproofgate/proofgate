@@ -165,6 +165,7 @@ export function runPostgresMigrationDryRun(opts: {
     let rowsSeeded = 0;
     let headApplied = false;
     let backwardCompatPassed = false;
+    let backwardCompatStatus: "passed" | "failed" | "not_run" = "not_run";
     let errMsg: string | undefined;
 
     try {
@@ -174,17 +175,19 @@ export function runPostgresMigrationDryRun(opts: {
         throw new Error(`Could not create disposable schema: ${createRes.stderr.split("\n")[0]}`);
       }
 
-      // 2. Apply prior base-ref migrations from the same directory in sorted order
+      // 2. Apply prior base-ref migrations from the same directory in sorted order (strictly isolated search_path — NEVER fall back to public!)
       const dirRel = path.posix.dirname(sqlFile);
       const baseFiles = listGitMigrationFiles(opts.repoPath, opts.baseRef, dirRel);
       for (const bf of baseFiles) {
-        // Apply base files strictly earlier than or equal to sqlFile
         if (bf > sqlFile) continue;
         const rawBase = readGitFileSafe(opts.repoPath, opts.baseRef, bf);
         if (!rawBase) continue;
         const { upSql } = extractMigrationUpSql(rawBase);
         if (!upSql) continue;
-        const res = runPsql(psqlBin, pgUrl, `SET search_path TO ${quoteIdent(schemaName)}, public;\n${upSql}`);
+        if (/\bpublic\./i.test(upSql)) {
+          throw new Error(`Refusing to execute base migration ${bf} referencing explicit public.* schema against shared database.`);
+        }
+        const res = runPsql(psqlBin, pgUrl, `SET search_path TO ${quoteIdent(schemaName)};\n${upSql}`);
         if (!res.ok) {
           throw new Error(`Base migration ${bf} failed to apply: ${res.stderr.split("\n")[0]}`);
         }
@@ -226,7 +229,7 @@ export function runPostgresMigrationDryRun(opts: {
         const seedRes = runPsql(
           psqlBin,
           pgUrl,
-          `SET search_path TO ${quoteIdent(schemaName)}, public;\nINSERT INTO ${quoteIdent(tableName)} (${colNamesSql}) VALUES (${valsSql});`
+          `SET search_path TO ${quoteIdent(schemaName)};\nINSERT INTO ${quoteIdent(tableName)} (${colNamesSql}) VALUES (${valsSql});`
         );
         if (seedRes.ok) rowsSeeded++;
       }
@@ -240,7 +243,12 @@ export function runPostgresMigrationDryRun(opts: {
       }
       const { upSql, noTransaction } = extractMigrationUpSql(rawHead);
       if (upSql) {
-        const execSql = `SET search_path TO ${quoteIdent(schemaName)}, public;\nSET lock_timeout = '2s';\n${upSql}`;
+        if (/\bpublic\./i.test(upSql)) {
+          throw new Error(
+            `Refusing to dry-run ${sqlFile}: explicit "public." schema qualifier could mutate the target database outside disposable schema ${schemaName}. Use unqualified table names or a dedicated throwaway DB.`
+          );
+        }
+        const execSql = `SET search_path TO ${quoteIdent(schemaName)};\nSET lock_timeout = '2s';\n${upSql}`;
         const headRes = runPsql(psqlBin, pgUrl, execSql, { singleTransaction: !noTransaction });
         if (!headRes.ok) {
           throw new Error(headRes.stderr.split("\n").slice(0, 3).join(" | "));
@@ -257,12 +265,14 @@ export function runPostgresMigrationDryRun(opts: {
       if (compatChecks.length > 0) {
         const compatRes = runPsql(psqlBin, pgUrl, compatChecks.join("\n"));
         if (!compatRes.ok) {
+          backwardCompatStatus = "failed";
           throw new Error(
             `Rolling-deploy backward-compatibility failed (old replicas would crash): ${compatRes.stderr.split("\n")[0]}`
           );
         }
       }
       backwardCompatPassed = true;
+      backwardCompatStatus = "passed";
     } catch (err) {
       errMsg = err instanceof Error ? err.message : String(err);
       findings.push({
@@ -286,6 +296,7 @@ export function runPostgresMigrationDryRun(opts: {
       rowsSeeded,
       headApplied,
       backwardCompatPassed,
+      backwardCompatStatus,
       passed: !errMsg && headApplied && backwardCompatPassed,
       error: errMsg,
       durationMs: Date.now() - started,

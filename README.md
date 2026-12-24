@@ -1,51 +1,59 @@
-# ProofGate
+# ProofGate (`@proofgate/cli`)
 
-Deterministic **PR Proof-of-Work Engine & GitHub Action** for AI-generated code.
+Deterministic **Pre-Push Verification Gate, MCP Self-Healing Loop & GitHub Action** for AI-written code.
 
-Before a human spends 20 minutes reviewing a large AI-authored PR, ProofGate proves the diff works live and posts **one sticky PR comment** with visual diffs, AST impact chains, API security/fuzz results, SQL migration safety checks, and replayable Playwright traces.
+ProofGate catches reward-hacked tests, surviving changed-line mutants, destructive/locking Postgres migrations, hallucinated packages, broken user flows, and unauthenticated API leaks **before** code hits `main` or production.
 
 ## 60-Second Setup
 
 ```bash
-# 1. Auto-detect stack/routes and generate proofgate.json + .github/workflows/proofgate.yml
-npx proofgate init
+# 1. Auto-detect stack/routes and wire .githooks/pre-push (without displacing existing hooks)
+npx @proofgate/cli init --hook
 
-# 2. Run locally against your dev server
-npx proofgate check --url http://127.0.0.1:3000 --base HEAD~1 --head HEAD
+# 2. Register ProofGate MCP in Claude Code, Codex, or Cursor (agent self-healing loop)
+claude mcp add proofgate -- npx @proofgate/cli mcp
+
+# 3. Run locally against your dev server (+ optional mutation gate & disposable Postgres dry-run)
+npx @proofgate/cli check \
+  --url http://127.0.0.1:5173 \
+  --head WORKTREE \
+  --mutate \
+  --pg-url "$PROOFGATE_DRY_RUN_DB_URL"
 ```
 
-### Or Drop Directly into GitHub Actions
+### GitHub Actions
 
 ```yaml
-- name: Run ProofGate PR Proof-of-Work
-  uses: jordanlumley/proofgate@v0.3
-  with:
-    url: ${{ steps.preview.outputs.url }}
-    base-url: https://staging.yourapp.com # optional Before/After pixel diff
-    github-token: ${{ secrets.GITHUB_TOKEN }}
+permissions:
+  contents: read
+  pull-requests: write
+
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0
+  - name: Run ProofGate Verification
+    uses: jordanlumley/proofgate@v0.3
+    with:
+      url: ${{ vars.PROOFGATE_PREVIEW_URL || 'http://127.0.0.1:5173' }}
+      cloud-url: https://app.proofgate.dev
+      proofgate-token: ${{ secrets.PROOFGATE_TOKEN }}
+      github-token: ${{ secrets.GITHUB_TOKEN }}
+      mutate: "true"
 ```
 
 ## What ProofGate Verifies (100% Deterministic, Zero LLM Flakiness)
 
-1. **AST Semantic Change Graph:** Traces edited leaf components across packages up to their owning routes (TanStack Router, React Router, Next.js App Router, Express/Hono, brace-scoped Go `chi` routers).
-2. **Live Browser Proof (Desktop `1440×900` & Mobile `390×844`):**
-   - Optional **Before-vs-After pixel diffing** (`--base-url`) with interactive After / Before / Diff Mask toggles
-   - **Network Storm Detector** (flags runaway `useEffect` / polling loops)
-   - Console/page/HTTP ≥400 errors, horizontal overflow, broken images, tap targets, tabs & modal layout checks
-   - Automatic replayable **Playwright `.zip` trace** on any failing route
-3. **3-Layer Live API Boundary Proofs:**
-   - Unauthenticated `401/403` enforcement on every changed protected endpoint
-   - Malformed-JSON & wrong-type **500-panic / stack-trace leak fuzzer**
-   - Optional **cross-tenant IDOR isolation** (`User A` vs `User B` sessions)
-   - One-shot `curl` repro commands on every failure
-4. **AST & SQL Migration Safety Invariants:**
-   - Blocks removed auth guards, hardcoded credentials, `dangerouslySetInnerHTML`/`eval`/`innerHTML`, and destructive UP SQL migrations (`DROP TABLE`/`DROP COLUMN`/`TRUNCATE`)
-   - Warns on `ADD COLUMN NOT NULL` without `DEFAULT`, `CREATE INDEX` without `CONCURRENTLY`, `@ts-ignore`, `mailto:`, and oversized PR diffs
-5. **Portable Escape Hatch:** `--emit-playwright` exports a standard, zero-lock-in `@playwright/test` `.spec.ts` file.
+1. **AST Anti-Cheat & Changed-Line Mutation Gate (`--mutate`):** Uses the TypeScript Compiler API to block `.skip`/`.only`, tautological `expect(true).toBe(true)`, weakened matchers, mocked changed modules, no-op click handlers, and silent `catch {}` blocks. `--mutate` flips changed-line operators and asserts your real test suite kills every mutant (failing closed on runner timeouts/errors).
+2. **Base-SHA Policy Tamper Guard & Secret Redaction:** Anchors `proofgate.json` and `.proofgate/invariants.json` to `git show <baseRef>` so an agent cannot weaken gates or corrupt JSON in the same PR. Redacts detected API keys before writing local artifacts or Proof Receipts.
+3. **Live Supply-Chain / Slopsquatting Check:** Verifies newly added npm, PyPI, and Go dependencies against live registries—blocking HTTP 404 hallucinated packages and warning on freshly created packages or `postinstall` hooks.
+4. **Multi-Line SQL Parser & Disposable Postgres Dry-Run (`--pg-url`):** Creates an isolated `proofgate_dryrun_*` schema (never touches `public`), seeds rows into base tables, enforces `lock_timeout = '2s'`, catches `CREATE INDEX CONCURRENTLY` inside a transaction, and checks rolling-deploy backward compatibility.
+5. **Live Browser Proof, Living Money Paths & 3-Layer API Boundary Proofs:** Desktop `1440×900` + Mobile `390×844` visual diffing, Network Storm detection, declarative `proofgate record` user journeys, unauthenticated `401/403` probes, 500-panic fuzzing, cross-tenant IDOR verification, and post-deploy `proofgate smoke` canaries.
+6. **Portable Escape Hatch:** `--emit-playwright` exports a standard `@playwright/test` `.spec.ts` file.
 
 ## Local Development
 
 ```bash
 npm install
-make check   # eslint --max-warnings 0, tsc --noEmit, vitest, build, and 5-bug live adversarial harness
+make check   # eslint --max-warnings 0, tsc --noEmit, vitest, build, and live adversarial harness
 ```

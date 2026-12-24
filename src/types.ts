@@ -66,6 +66,7 @@ export interface MigrationDryRunResult {
   rowsSeeded: number;
   headApplied: boolean;
   backwardCompatPassed: boolean;
+  backwardCompatStatus?: "passed" | "failed" | "not_run";
   passed: boolean;
   error?: string;
   durationMs: number;

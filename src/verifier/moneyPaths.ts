@@ -141,6 +141,9 @@ async function runSingleStep(page: Page, baseUrl: string, step: MoneyPathStep): 
       await assertJsonPayload(await res.text(), step.expectJsonKey, step.expectJsonValue);
       return;
     }
+    default: {
+      throw new Error(`Unknown money path step action: "${String((step as { action?: unknown }).action)}"`);
+    }
   }
 }
 
@@ -166,7 +169,17 @@ export async function runMoneyPaths(
     let screenshotPath: string | undefined;
 
     try {
-      for (let i = 0; i < spec.steps.length; i++) {
+      if (!Array.isArray(spec.steps) || spec.steps.length === 0) {
+        failedStep = {
+          index: 0,
+          action: "goto",
+          target: spec.name,
+          passed: false,
+          durationMs: 0,
+          error: "Money path has 0 steps — define at least one real verification step.",
+        };
+      }
+      for (let i = 0; i < (spec.steps?.length ?? 0); i++) {
         const step = spec.steps[i];
         const sStart = Date.now();
         try {
