@@ -11,9 +11,11 @@ import type {
   UnverifiedFile,
 } from "../types.js";
 import { analyzeAntiCheat } from "./antiCheat.js";
+import { loadTrustedBasePolicy } from "./basePolicy.js";
 import { isPublicApiPath, parseGoRouterSource } from "./goRouter.js";
 import { evaluatePinnedInvariants } from "./pinnedInvariants.js";
-import { analyzeSqlMigrationSafety } from "./sqlMigration.js";
+import { redactSecrets, SECRET_RE } from "./redact.js";
+import { analyzeSqlMigrationSafety, isMigrationFile } from "./sqlMigration.js";
 import { buildTsSemanticGraph, isTestFilePath } from "./tsGraph.js";
 
 function git(repoPath: string, args: string[]): string {
@@ -30,8 +32,6 @@ function isLockOrGenerated(file: string): boolean {
   );
 }
 
-const SECRET_RE =
-  /\b(sk_live_[A-Za-z0-9]{12,}|sk_test_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|re_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/;
 const AUTH_GUARD_RE =
   /\b(authMiddleware|requireAuth|Authenticate\(|CheckAdminKey|RequireProxyAuth|withAuth)\b/;
 
@@ -130,7 +130,7 @@ export function parseUnifiedDiffHunks(
             line: currentLine,
             title: "Potential hardcoded credential or API key",
             detail: "Detected a live/test credential prefix committed directly in source code.",
-            snippet: content.trim().slice(0, 120),
+            snippet: redactSecrets(content.trim()).slice(0, 120),
           });
         }
       }
@@ -192,6 +192,12 @@ export function parseUnifiedDiffHunks(
   return { addedLinesByFile, findings };
 }
 
+export function getRepoUnifiedDiff(repoPath: string, baseRef: string, headRef: string): string {
+  const isWorktree = headRef.toUpperCase() === "WORKTREE";
+  const diffRangeArgs = isWorktree ? [baseRef] : [`${baseRef}..${headRef}`];
+  return git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
+}
+
 /**
  * Full semantic diff analyzer:
  * 1. Git diff stats & added-line maps (`base..head` or `WORKTREE`)
@@ -244,24 +250,46 @@ export function analyzeSemanticRepoDiff(
   }
 
   const unifiedDiff = git(repoPath, ["diff", "-U3", ...diffRangeArgs]);
-  const { addedLinesByFile, findings } = parseUnifiedDiffHunks(unifiedDiff, files, config);
-  findings.push(...analyzeAntiCheat(unifiedDiff, repoPath));
+  const basePolicy = loadTrustedBasePolicy(repoPath, baseRef, headRef, config);
+  const effectiveConfig = basePolicy.trustedConfig;
+  const { addedLinesByFile, findings } = parseUnifiedDiffHunks(unifiedDiff, files, effectiveConfig);
+  findings.push(...basePolicy.tamperFindings);
+  findings.push(
+    ...analyzeAntiCheat(unifiedDiff, repoPath, {
+      baseRef,
+      headRef,
+      addedLinesByFile,
+      changedFiles: files.filter((f) => f.status !== "D").map((f) => f.path),
+    })
+  );
 
   const changedFilePaths = files.filter((f) => f.status !== "D").map((f) => f.path);
-  findings.push(...evaluatePinnedInvariants(repoPath, unifiedDiff, changedFilePaths, extraInvariants));
+  findings.push(
+    ...evaluatePinnedInvariants(
+      repoPath,
+      unifiedDiff,
+      changedFilePaths,
+      extraInvariants,
+      basePolicy.anchoredToBase ? basePolicy.trustedInvariants : undefined
+    )
+  );
 
-  // 1. TS/TSX/JS AST Semantic Graph
-  const tsGraph = buildTsSemanticGraph(repoPath, changedFilePaths, addedLinesByFile, Boolean(config.allowMailto));
+  // 1. TS/TSX/JS AST Semantic Graph (includes reverse-traced Express/Hono/Next API handlers!)
+  const tsGraph = buildTsSemanticGraph(repoPath, changedFilePaths, addedLinesByFile, Boolean(effectiveConfig.allowMailto));
   findings.push(...tsGraph.astFindings);
 
-  // 2. Scope-aware Go Router Parser (reads actual file content at headRef or worktree)
+  // 2. Scope-aware Go Router Parser + Handler-to-Router Call-Graph Tracing
   const apiRoutesMap = new Map<string, DiscoveredApiRoute>();
   for (const r of tsGraph.discoveredApiRoutes) {
     apiRoutesMap.set(`${r.method} ${r.path}`, r);
   }
 
+  // Collect modified Go handler function names so edits inside `*_handlers.go` trace back to their router!
+  const modifiedGoHandlerNames = new Set<string>();
+  const modifiedGoDirs = new Set<string>();
   for (const fileRel of changedFilePaths) {
     if (!fileRel.endsWith(".go") || isTestFilePath(fileRel)) continue;
+    modifiedGoDirs.add(path.posix.dirname(fileRel));
     const addedLines = addedLinesByFile.get(fileRel);
     if (!addedLines || addedLines.size === 0) continue;
 
@@ -274,6 +302,17 @@ export function analyzeSemanticRepoDiff(
       continue;
     }
 
+    // Track which `func (s *Server) handleFoo(...)` surrounds any added line
+    const srcLines = sourceText.split("\n");
+    let currentFuncName = "";
+    for (let i = 0; i < srcLines.length; i++) {
+      const fnMatch = srcLines[i].match(/^func\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (fnMatch) currentFuncName = fnMatch[1];
+      if (addedLines.has(i + 1) && currentFuncName) {
+        modifiedGoHandlerNames.add(currentFuncName);
+      }
+    }
+
     const parsed = parseGoRouterSource(sourceText, fileRel);
     for (const route of parsed.routes) {
       if (!addedLines.has(route.line)) continue;
@@ -281,8 +320,6 @@ export function analyzeSemanticRepoDiff(
       if (!apiRoutesMap.has(key)) {
         apiRoutesMap.set(key, route);
       }
-      // Structural warning: newly added non-public API route registered outside any auth middleware
-      // in a router file that uses auth middleware elsewhere!
       if (
         parsed.fileUsesAuthMiddleware &&
         route.likelyProtected &&
@@ -305,9 +342,47 @@ export function analyzeSemanticRepoDiff(
     }
   }
 
-  // 3. SQL & database migration safety checks on added migration lines
+  // Call-graph trace: scan sibling Go router files in modified Go packages for references to modified handler functions
+  if (modifiedGoHandlerNames.size > 0) {
+    for (const dirRel of modifiedGoDirs) {
+      const absDir = path.join(repoPath, dirRel);
+      if (!fs.existsSync(absDir)) continue;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isFile() || !e.name.endsWith(".go") || e.name.endsWith("_test.go")) continue;
+        const siblingRel = dirRel === "." ? e.name : `${dirRel}/${e.name}`;
+        let sibText: string;
+        try {
+          sibText = fs.readFileSync(path.join(repoPath, siblingRel), "utf8");
+        } catch {
+          continue;
+        }
+        if (!/\.(?:Get|Post|Put|Patch|Delete|Route|Mount)\s*\(/.test(sibText)) continue;
+        const sibLines = sibText.split("\n");
+        const parsed = parseGoRouterSource(sibText, siblingRel);
+        for (const route of parsed.routes) {
+          const lineText = sibLines[route.line - 1] ?? "";
+          for (const fnName of modifiedGoHandlerNames) {
+            if (new RegExp(`\\b${fnName}\\b`).test(lineText)) {
+              const key = `${route.method} ${route.path}`;
+              if (!apiRoutesMap.has(key)) {
+                apiRoutesMap.set(key, route);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. SQL & database migration safety checks on added migration lines (.sql AND TS/JS migrations)
   for (const fileRel of changedFilePaths) {
-    if (!/\.sql$/i.test(fileRel) || isTestFilePath(fileRel)) continue;
+    if (!isMigrationFile(fileRel) || isTestFilePath(fileRel)) continue;
     const addedLines = addedLinesByFile.get(fileRel);
     if (!addedLines || addedLines.size === 0) continue;
 

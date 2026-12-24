@@ -133,16 +133,28 @@ jobs:
 `;
 }
 
-export function renderPrePushHook(): string {
+export function renderPrePushHook(detection?: InitRepoDetection): string {
+  const defaultPort = detection?.defaultPort ?? 3000;
   return `#!/usr/bin/env bash
 set -euo pipefail
 
 # ProofGate pre-push autonomous safety gate
-# Runs anti-cheat, SQL migration, pinned invariants, and AST diff checks before code hits origin.
+# Diffs against the upstream tracking branch (@{u}) when present, else HEAD~1.
+# Automatically runs live Chromium + API proofs when a local server is reachable on PROOFGATE_URL
+# (default http://127.0.0.1:${defaultPort}); otherwise runs tamper-proof static/AST/anti-cheat checks
+# and honestly reports UNVERIFIED runtime checks.
+BASE_REF="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo 'HEAD~1')"
+TARGET_URL="\${PROOFGATE_URL:-http://127.0.0.1:${defaultPort}}"
+PG_BIN="npx --yes proofgate"
 if command -v proofgate >/dev/null 2>&1; then
-  proofgate check --base HEAD~1 --head WORKTREE --skip-browser
+  PG_BIN="proofgate"
+fi
+
+if curl -sf --max-time 2 "$TARGET_URL" >/dev/null 2>&1; then
+  $PG_BIN check --base "$BASE_REF" --head HEAD --url "$TARGET_URL"
 else
-  npx --yes proofgate check --base HEAD~1 --head WORKTREE --skip-browser
+  echo "[ProofGate] No local server listening at $TARGET_URL — running static/AST/anti-cheat/supply-chain checks (runtime checks UNVERIFIED)."
+  $PG_BIN check --base "$BASE_REF" --head HEAD --skip-browser
 fi
 `;
 }
@@ -174,7 +186,7 @@ export function runInitWizard(
   let hookWritten = false;
   if (opts.installHook && (!fs.existsSync(hookPath) || opts.force)) {
     fs.mkdirSync(hookDir, { recursive: true });
-    fs.writeFileSync(hookPath, renderPrePushHook(), { encoding: "utf8", mode: 0o755 });
+    fs.writeFileSync(hookPath, renderPrePushHook(detection), { encoding: "utf8", mode: 0o755 });
     hookWritten = true;
   }
 

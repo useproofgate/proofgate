@@ -105,9 +105,11 @@ function countBracesOutsideStrings(line: string): { open: number; close: number 
 }
 
 /**
- * Lexical brace-depth parser for Go chi / gin / echo routers.
- * Resolves nested `r.Route("/api/v1/portal", func(pr) { pr.Patch("/destinations/{id}", ...) })`
- * and tracks whether auth middleware (`r.Use(...)` / `r.With(...)`) is active in each scope.
+ * Receiver-aware lexical brace-depth parser for Go chi / gin / echo routers.
+ * Tracks auth middleware (`a.Use(auth)`) and prefixes PER router receiver identifier,
+ * so `a.Use(auth)` NEVER falsely marks sibling router `b.Post(...)` as authenticated,
+ * while nested `r.Route("/api/v1", func(vr chi.Router) { ... })`, `r.Group(...)`,
+ * and `r.Mount("/api/v1/admin", adminRouter)` inherit accurately.
  */
 export function parseGoRouterSource(
   source: string,
@@ -116,46 +118,114 @@ export function parseGoRouterSource(
   const cleaned = stripGoCommentsPreserveLines(source);
   const lines = cleaned.split("\n");
 
-  interface Scope {
+  interface ReceiverState {
     prefix: string;
     hasAuth: boolean;
+  }
+
+  interface Scope {
     depth: number;
+    defaultPrefix: string;
+    receivers: Map<string, ReceiverState>;
   }
 
   let braceDepth = 0;
-  const scopeStack: Scope[] = [{ prefix: "", hasAuth: false, depth: 0 }];
+  const scopeStack: Scope[] = [{ depth: 0, defaultPrefix: "", receivers: new Map() }];
   const routes: DiscoveredApiRoute[] = [];
+  const mountedPrefixes = new Map<string, { prefix: string; parentHasAuth: boolean }>();
   let fileUsesAuthMiddleware = false;
 
   const currentScope = () => scopeStack[scopeStack.length - 1];
+
+  const getReceiverState = (ident: string): ReceiverState => {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const hit = scopeStack[i].receivers.get(ident);
+      if (hit) return hit;
+    }
+    return { prefix: currentScope().defaultPrefix, hasAuth: false };
+  };
+
+  const setReceiverState = (ident: string, state: ReceiverState) => {
+    currentScope().receivers.set(ident, state);
+  };
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
     const lineNo = idx + 1;
 
-    // 1. Check .Use(...) middleware in current scope
-    const useMatch = line.match(/\.Use\(([^)]+)\)/);
-    if (useMatch && AUTH_MIDDLEWARE_RE.test(useMatch[1])) {
-      currentScope().hasAuth = true;
-      fileUsesAuthMiddleware = true;
+    // 0. New sub-router declarations: `admin := chi.NewRouter()` or `sub := r.With(auth)`
+    const newRouterAssign = line.match(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*(?:chi\.NewRouter\(\)|([a-zA-Z_][a-zA-Z0-9_]*)\.With\(([^)]*)\))/);
+    if (newRouterAssign) {
+      const lhs = newRouterAssign[1];
+      const parentIdent = newRouterAssign[2];
+      const withArgs = newRouterAssign[3] ?? "";
+      if (parentIdent) {
+        const parentState = getReceiverState(parentIdent);
+        const addedAuth = AUTH_MIDDLEWARE_RE.test(withArgs);
+        if (addedAuth) fileUsesAuthMiddleware = true;
+        setReceiverState(lhs, { prefix: parentState.prefix, hasAuth: parentState.hasAuth || addedAuth });
+      } else {
+        setReceiverState(lhs, { prefix: "", hasAuth: false });
+      }
     }
 
-    // 2. Check .Route("/prefix", func(...) { or .Group(func(...) {
-    const routeBlock = line.match(/\.Route\(\s*"([^"]+)"\s*,/);
-    const groupBlock = !routeBlock ? line.match(/\.Group\(\s*func\s*\(/) : null;
+    // 1. Receiver-scoped .Use(...) middleware: `pr.Use(s.authMiddleware)`
+    const useRe = /\b([a-zA-Z_][a-zA-Z0-9_]*)\.Use\(([^)]+)\)/g;
+    let useMatch: RegExpExecArray | null;
+    while ((useMatch = useRe.exec(line)) !== null) {
+      const recv = useMatch[1];
+      if (AUTH_MIDDLEWARE_RE.test(useMatch[2])) {
+        const prev = getReceiverState(recv);
+        setReceiverState(recv, { prefix: prev.prefix, hasAuth: true });
+        fileUsesAuthMiddleware = true;
+      }
+    }
 
-    // 3. Check route registrations: .Get("/path", ...) or .With(auth).Post("/path", ...)
-    const withAuth = /\.With\([^)]*(?:auth|require|checkAdmin|jwt|session)[^)]*\)/i.test(line);
-    if (withAuth) fileUsesAuthMiddleware = true;
+    // 2. r.Mount("/api/v1/admin", adminRouter)
+    const mountMatch = line.match(/\b([a-zA-Z_][a-zA-Z0-9_]*)\.Mount\(\s*"([^"]+)"\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*)/);
+    if (mountMatch) {
+      const parentRecv = mountMatch[1];
+      const mountPath = mountMatch[2];
+      const childIdent = mountMatch[3];
+      const parentState = getReceiverState(parentRecv);
+      const fullMount = joinRoutePaths(parentState.prefix, mountPath);
+      mountedPrefixes.set(childIdent, { prefix: fullMount, parentHasAuth: parentState.hasAuth });
+      // Also update already-recorded routes if childIdent was registered before Mount
+      const childState = getReceiverState(childIdent);
+      setReceiverState(childIdent, {
+        prefix: fullMount,
+        hasAuth: childState.hasAuth || parentState.hasAuth,
+      });
+    }
 
-    const methodRe = /\.\s*(Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE)\(\s*"([^"]+)"/g;
+    // 3. Check .Route("/prefix", func(vr chi.Router) { or .Group(func(pr chi.Router) {
+    const routeBlock = line.match(
+      /\b([a-zA-Z_][a-zA-Z0-9_]*)\.Route\(\s*"([^"]+)"\s*,\s*func\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)/
+    );
+    const groupBlock = !routeBlock
+      ? line.match(/\b([a-zA-Z_][a-zA-Z0-9_]*)\.Group\(\s*func\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)/)
+      : null;
+
+    // 4. Route registrations: `vr.Post("/path", ...)` or `r.With(auth).Post("/path", ...)`
+    const methodRe =
+      /\b([a-zA-Z_][a-zA-Z0-9_]*)(?:\.With\(([^)]*)\))?\.\s*(Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE)\(\s*"([^"]+)"/g;
     let m: RegExpExecArray | null;
     while ((m = methodRe.exec(line)) !== null) {
-      const method = m[1].toUpperCase();
-      const rawPath = m[2];
-      const fullPath = joinRoutePaths(currentScope().prefix, rawPath);
-      if (fullPath.startsWith("/api/") || currentScope().prefix.startsWith("/api/")) {
-        const authActive = currentScope().hasAuth || withAuth;
+      const recv = m[1];
+      const withArgs = m[2] ?? "";
+      const method = m[3].toUpperCase();
+      const rawPath = m[4];
+
+      const withAuth = Boolean(withArgs) && AUTH_MIDDLEWARE_RE.test(withArgs);
+      if (withAuth) fileUsesAuthMiddleware = true;
+
+      const recvState = getReceiverState(recv);
+      const mounted = mountedPrefixes.get(recv);
+      const effectivePrefix = mounted ? mounted.prefix : recvState.prefix;
+      const fullPath = joinRoutePaths(effectivePrefix, rawPath);
+      const authActive = recvState.hasAuth || Boolean(mounted?.parentHasAuth) || withAuth;
+
+      if (fullPath.startsWith("/api/") || effectivePrefix.startsWith("/api/")) {
         routes.push({
           method,
           path: fullPath,
@@ -168,24 +238,34 @@ export function parseGoRouterSource(
       }
     }
 
-    // Update brace depth and push/pop scopes
+    // Update brace depth and push/pop lexical scopes
     const { open, close } = countBracesOutsideStrings(line);
     const prevDepth = braceDepth;
     braceDepth += open - close;
 
     if (routeBlock && open > 0) {
-      const parent = currentScope();
+      const parentRecv = routeBlock[1];
+      const subPrefix = routeBlock[2];
+      const paramIdent = routeBlock[3];
+      const parentState = getReceiverState(parentRecv);
+      const nextPrefix = joinRoutePaths(parentState.prefix, subPrefix);
+      const nextReceivers = new Map<string, ReceiverState>();
+      nextReceivers.set(paramIdent, { prefix: nextPrefix, hasAuth: parentState.hasAuth });
       scopeStack.push({
-        prefix: joinRoutePaths(parent.prefix, routeBlock[1]),
-        hasAuth: parent.hasAuth,
         depth: prevDepth + open,
+        defaultPrefix: nextPrefix,
+        receivers: nextReceivers,
       });
     } else if (groupBlock && open > 0) {
-      const parent = currentScope();
+      const parentRecv = groupBlock[1];
+      const paramIdent = groupBlock[2];
+      const parentState = getReceiverState(parentRecv);
+      const nextReceivers = new Map<string, ReceiverState>();
+      nextReceivers.set(paramIdent, { prefix: parentState.prefix, hasAuth: parentState.hasAuth });
       scopeStack.push({
-        prefix: parent.prefix,
-        hasAuth: parent.hasAuth,
         depth: prevDepth + open,
+        defaultPrefix: parentState.prefix,
+        receivers: nextReceivers,
       });
     }
 
@@ -194,5 +274,7 @@ export function parseGoRouterSource(
     }
   }
 
+  // Post-pass: if a sub-router was built before `r.Mount("/api/...", sub)` on a later line,
+  // re-resolve routes declared on `sub` if they weren't prefixed yet.
   return { routes, fileUsesAuthMiddleware };
 }

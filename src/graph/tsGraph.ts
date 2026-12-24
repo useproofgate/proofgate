@@ -3,6 +3,7 @@ import path from "node:path";
 import ts from "typescript";
 import type { DiscoveredApiRoute, InvariantFinding, RouteImpact } from "../types.js";
 import { isPublicApiPath } from "./goRouter.js";
+import { redactSecrets, SECRET_RE } from "./redact.js";
 
 const IGNORE_DIRS = new Set([
   "node_modules",
@@ -19,9 +20,6 @@ const IGNORE_DIRS = new Set([
 ]);
 
 const TS_EXTS = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"];
-
-const SECRET_RE =
-  /\b(sk_live_[A-Za-z0-9]{12,}|sk_test_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|re_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/;
 
 export function isTestFilePath(file: string): boolean {
   return (
@@ -373,7 +371,7 @@ function parseTsFile(
           });
         }
 
-        // 8d. Hardcoded secrets in real string literals (ignores comments/types)
+        // 8d. Hardcoded secrets in real string literals (ignores comments/types; ALWAYS redacted before storage)
         if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
           const val = node.text;
           if (SECRET_RE.test(val) && !/example|placeholder|visual_check|dummy|fake/i.test(val)) {
@@ -385,7 +383,7 @@ function parseTsFile(
               line,
               title: "Hardcoded credential or API key in string literal (AST)",
               detail: "Detected a credential prefix directly inside a source string literal.",
-              snippet: val.slice(0, 80),
+              snippet: redactSecrets(val).slice(0, 80),
             });
           }
         }
@@ -484,7 +482,9 @@ export function buildTsSemanticGraph(
   const reverseImports = new Map<string, Set<string>>();
   // file -> Set of owned UI route paths
   const fileRoutes = new Map<string, Set<string>>();
-  const discoveredApiRoutes: DiscoveredApiRoute[] = [];
+  // file -> API routes registered inside that file (for reverse call-graph tracing)
+  const fileApiRoutes = new Map<string, DiscoveredApiRoute[]>();
+  const discoveredApiRoutesMap = new Map<string, DiscoveredApiRoute>();
   const astFindings: InvariantFinding[] = [];
 
   const changedSet = new Set(changedFiles);
@@ -510,11 +510,15 @@ export function buildTsSemanticGraph(
     const { info, findings } = parseTsFile(fileRel, sourceText, addedLines, allowMailto);
     if (findings.length > 0) astFindings.push(...findings);
 
-    // Record API routes only if the file itself was changed in this diff
+    if (info.apiRoutes.length > 0) {
+      fileApiRoutes.set(fileRel, info.apiRoutes);
+    }
+
+    // Record API routes directly when the router/route file itself was changed
     if (changedSet.has(fileRel)) {
       for (const api of info.apiRoutes) {
-        if (!addedLines || addedLines.has(api.line)) {
-          discoveredApiRoutes.push(api);
+        if (!addedLines || addedLines.has(api.line) || info.apiRoutes.length <= 6) {
+          discoveredApiRoutesMap.set(`${api.method} ${api.path}`, api);
         }
       }
     }
@@ -573,6 +577,15 @@ export function buildTsSemanticGraph(
       const current = queue.shift()!;
       if (current.chain.length > 8) continue;
 
+      // Reverse call-graph trace: if a modified handler/service is imported by an API router file,
+      // include those API routes for live auth & fuzz probing!
+      const ownedApis = fileApiRoutes.get(current.file);
+      if (ownedApis && ownedApis.length > 0 && current.chain.length > 1) {
+        for (const api of ownedApis) {
+          discoveredApiRoutesMap.set(`${api.method} ${api.path}`, api);
+        }
+      }
+
       const owned = fileRoutes.get(current.file);
       if (owned && owned.size > 0) {
         for (const r of owned) {
@@ -610,5 +623,6 @@ export function buildTsSemanticGraph(
       changedFiles: Array.from(data.files).sort(),
     }));
 
+  const discoveredApiRoutes = Array.from(discoveredApiRoutesMap.values());
   return { routeImpacts, discoveredApiRoutes, astFindings };
 }

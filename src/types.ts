@@ -10,12 +10,63 @@ export interface DiffFileStat {
 export interface InvariantFinding {
   id: string;
   severity: Severity;
-  category: "security" | "auth" | "hygiene" | "scope" | "runtime" | "anticheat" | "invariant";
+  category:
+    | "security"
+    | "auth"
+    | "hygiene"
+    | "scope"
+    | "runtime"
+    | "anticheat"
+    | "invariant"
+    | "supply-chain"
+    | "mutation"
+    | "migration";
   file: string;
   line?: number;
   title: string;
   detail: string;
   snippet?: string;
+}
+
+export interface VerificationLedger {
+  requiredChecks: string[];
+  executedChecks: string[];
+  skippedChecks: Array<{ check: string; reason: string }>;
+  unverifiedReasons: string[];
+  baselineCompared: boolean;
+}
+
+export interface MutantOutcome {
+  id: string;
+  file: string;
+  line: number;
+  operator: string;
+  before: string;
+  after: string;
+  status: "killed" | "survived" | "error";
+  durationMs: number;
+}
+
+export interface MutationGateResult {
+  testCommand: string;
+  mutantsGenerated: number;
+  mutantsKilled: number;
+  mutantsSurvived: number;
+  killRatePct: number;
+  passed: boolean;
+  outcomes: MutantOutcome[];
+}
+
+export interface MigrationDryRunResult {
+  file: string;
+  schemaName: string;
+  baseApplied: boolean;
+  rowsSeeded: number;
+  headApplied: boolean;
+  backwardCompatPassed: boolean;
+  passed: boolean;
+  error?: string;
+  durationMs: number;
 }
 
 export interface PinnedInvariant {
@@ -30,12 +81,26 @@ export interface PinnedInvariant {
 }
 
 export interface MoneyPathStep {
-  action: "goto" | "fill" | "click" | "expectText" | "expectHidden" | "reload";
+  action:
+    | "goto"
+    | "fill"
+    | "click"
+    | "expectText"
+    | "expectHidden"
+    | "reload"
+    | "apiRequest"
+    | "expectResponse";
   url?: string;
   selector?: string;
   label?: string;
   value?: string;
   text?: string;
+  /** For apiRequest / expectResponse steps */
+  method?: string;
+  body?: unknown;
+  expectStatus?: number;
+  expectJsonKey?: string;
+  expectJsonValue?: string | number | boolean;
 }
 
 export interface MoneyPathSpec {
@@ -226,7 +291,7 @@ export interface RouteVerification {
   passed: boolean;
 }
 
-export type Verdict = "PASS" | "WARN" | "BLOCK";
+export type Verdict = "PASS" | "WARN" | "BLOCK" | "UNVERIFIED";
 
 export interface ProofPacket {
   generatedAt: string;
@@ -235,11 +300,14 @@ export interface ProofPacket {
   durationMs: number;
   verdict: Verdict;
   summary: string;
+  ledger?: VerificationLedger;
   diff: DiffAnalysis;
   authProbes: AuthProbeResult[];
   fuzzProbes: FuzzProbeResult[];
   idorProbes: IdorProbeResult[];
   moneyPaths?: MoneyPathResult[];
+  mutations?: MutationGateResult;
+  migrationDryRuns?: MigrationDryRunResult[];
   routes: RouteVerification[];
   emittedSpecPath?: string;
 }
@@ -276,6 +344,12 @@ export interface ProofGateConfig {
   allowMailto?: boolean;
   maxPrLines?: number;
   stormThreshold?: number;
+  /** Optional control endpoint expected to return 200 for secondLogin during IDOR verification. */
+  secondUserControlPath?: string;
+  /** Test command used by the Differential Changed-Line Mutation Gate (e.g. "npm test" or "go test ./..."). */
+  testCommand?: string;
+  /** Enable Differential Changed-Line Mutation Gate automatically on check. */
+  mutationCheck?: boolean;
   moneyPaths?: MoneyPathSpec[];
   smoke?: {
     healthPaths?: string[];

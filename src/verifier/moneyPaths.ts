@@ -13,6 +13,38 @@ function stepTargetLabel(step: MoneyPathStep): string {
   return step.url || step.selector || step.label || step.text || step.action;
 }
 
+function getJsonPathValue(obj: unknown, keyPath: string): unknown {
+  let cur: unknown = obj;
+  for (const part of keyPath.split(".")) {
+    if (cur === null || typeof cur !== "object") return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+async function assertJsonPayload(
+  bodyText: string,
+  expectKey?: string,
+  expectValue?: string | number | boolean
+): Promise<void> {
+  if (!expectKey) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    throw new Error(`Expected JSON response containing "${expectKey}", but body was not valid JSON`);
+  }
+  const actual = getJsonPathValue(parsed, expectKey);
+  if (actual === undefined) {
+    throw new Error(`Expected JSON key "${expectKey}" in backend response, but it was missing`);
+  }
+  if (expectValue !== undefined && actual !== expectValue) {
+    throw new Error(
+      `Expected JSON "${expectKey}" === ${JSON.stringify(expectValue)}, got ${JSON.stringify(actual)}`
+    );
+  }
+}
+
 async function runSingleStep(page: Page, baseUrl: string, step: MoneyPathStep): Promise<void> {
   const timeout = 10_000;
   switch (step.action) {
@@ -62,6 +94,51 @@ async function runSingleStep(page: Page, baseUrl: string, step: MoneyPathStep): 
     }
     case "reload": {
       await page.reload({ waitUntil: "networkidle", timeout });
+      return;
+    }
+    case "apiRequest": {
+      if (!step.url) throw new Error("apiRequest step requires url");
+      const target = step.url.startsWith("http")
+        ? step.url
+        : `${baseUrl.replace(/\/+$/, "")}${step.url}`;
+      const method = (step.method || "GET").toUpperCase();
+      const res = await page.request.fetch(target, {
+        method,
+        data: step.body,
+        timeout,
+      });
+      const expectedStatus = step.expectStatus ?? 200;
+      if (res.status() !== expectedStatus) {
+        throw new Error(`apiRequest ${method} ${step.url} expected HTTP ${expectedStatus}, got HTTP ${res.status()}`);
+      }
+      await assertJsonPayload(await res.text(), step.expectJsonKey, step.expectJsonValue);
+      return;
+    }
+    case "expectResponse": {
+      if (!step.url) throw new Error("expectResponse step requires url substring");
+      const respPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes(step.url!) &&
+          (!step.method || res.request().method().toUpperCase() === step.method.toUpperCase()),
+        { timeout }
+      );
+      if (step.selector) {
+        await page.locator(step.selector).first().click({ timeout });
+      } else if (step.label) {
+        await page
+          .getByRole("button", { name: new RegExp(step.label, "i") })
+          .or(page.getByRole("link", { name: new RegExp(step.label, "i") }))
+          .first()
+          .click({ timeout });
+      }
+      const res = await respPromise;
+      const expectedStatus = step.expectStatus ?? 200;
+      if (res.status() !== expectedStatus) {
+        throw new Error(
+          `expectResponse ${step.url} expected HTTP ${expectedStatus}, got HTTP ${res.status()}`
+        );
+      }
+      await assertJsonPayload(await res.text(), step.expectJsonKey, step.expectJsonValue);
       return;
     }
   }

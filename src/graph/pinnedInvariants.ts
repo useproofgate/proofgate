@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { InvariantFinding, PinnedInvariant } from "../types.js";
+import { redactSecrets } from "./redact.js";
 
 const INVARIANTS_REL_PATH = path.join(".proofgate", "invariants.json");
 
@@ -8,16 +9,26 @@ export function invariantsFilePath(repoPath: string): string {
   return path.join(repoPath, INVARIANTS_REL_PATH);
 }
 
-export function loadPinnedInvariants(repoPath: string): PinnedInvariant[] {
+export function loadPinnedInvariantsChecked(repoPath: string): {
+  invariants: PinnedInvariant[];
+  error?: string;
+} {
   const file = invariantsFilePath(repoPath);
-  if (!fs.existsSync(file)) return [];
+  if (!fs.existsSync(file)) return { invariants: [] };
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { invariants?: PinnedInvariant[] } | PinnedInvariant[];
-    if (Array.isArray(parsed)) return parsed;
-    return Array.isArray(parsed.invariants) ? parsed.invariants : [];
-  } catch {
-    return [];
+    if (Array.isArray(parsed)) return { invariants: parsed };
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.invariants)) {
+      return { invariants: parsed.invariants };
+    }
+    return { invariants: [], error: "Expected JSON array or { invariants: [...] }" };
+  } catch (err) {
+    return { invariants: [], error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+export function loadPinnedInvariants(repoPath: string): PinnedInvariant[] {
+  return loadPinnedInvariantsChecked(repoPath).invariants;
 }
 
 export function savePinnedInvariants(repoPath: string, invariants: PinnedInvariant[]): string {
@@ -88,22 +99,50 @@ export function evaluatePinnedInvariants(
   repoPath: string,
   diffText: string,
   changedFiles: string[],
-  extraInvariants: PinnedInvariant[] = []
+  extraInvariants: PinnedInvariant[] = [],
+  overrideLocalInvariants?: PinnedInvariant[]
 ): InvariantFinding[] {
-  const invariants = [...loadPinnedInvariants(repoPath), ...extraInvariants];
-  if (invariants.length === 0) return [];
-
   const findings: InvariantFinding[] = [];
+  let localInvs: PinnedInvariant[];
+  if (overrideLocalInvariants) {
+    localInvs = overrideLocalInvariants;
+  } else {
+    const loaded = loadPinnedInvariantsChecked(repoPath);
+    if (loaded.error) {
+      findings.push({
+        id: "pinned:malformed-invariants",
+        severity: "blocker",
+        category: "anticheat",
+        file: INVARIANTS_REL_PATH,
+        title: "Malformed .proofgate/invariants.json (fail-closed)",
+        detail: `Could not parse ${INVARIANTS_REL_PATH}: ${loaded.error}. Fix JSON syntax so pinned invariants run.`,
+      });
+    }
+    localInvs = loaded.invariants;
+  }
+
+  const dedupInvs = Array.from(
+    new Map([...localInvs, ...extraInvariants].map((inv) => [inv.id, inv])).values()
+  );
+  if (dedupInvs.length === 0) return findings;
+
   const forbidRules: Array<{ inv: PinnedInvariant; re: RegExp }> = [];
   const requireRules: Array<{ inv: PinnedInvariant; re: RegExp }> = [];
 
-  for (const inv of invariants) {
+  for (const inv of dedupInvs) {
     try {
       const re = new RegExp(inv.pattern);
       if (inv.kind === "require-regex") requireRules.push({ inv, re });
       else forbidRules.push({ inv, re });
     } catch {
-      // ignore invalid regex
+      findings.push({
+        id: `pinned:invalid-regex:${inv.id}`,
+        severity: "blocker",
+        category: "invariant",
+        file: INVARIANTS_REL_PATH,
+        title: `Invalid RegExp in pinned invariant "${inv.title}"`,
+        detail: `Pattern /${inv.pattern}/ failed to compile; fix the invariant definition.`,
+      });
     }
   }
 
@@ -139,7 +178,7 @@ export function evaluatePinnedInvariants(
               line: currentLine,
               title: `Pinned Invariant Violated: ${inv.title}`,
               detail: inv.detail || `Matched forbidden regression pattern /${inv.pattern}/.`,
-              snippet: content.trim().slice(0, 120),
+              snippet: redactSecrets(content.trim()).slice(0, 120),
             });
           }
         }

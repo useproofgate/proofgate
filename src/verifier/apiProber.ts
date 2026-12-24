@@ -9,8 +9,19 @@ import type {
 const STACK_TRACE_RE =
   /(goroutine \d+|runtime error:|panic:|TypeError:|ReferenceError:|SyntaxError:|Traceback \(most recent call last\)|SQLSTATE [0-9A-Z]{5}|at Object\.<anonymous>|node:internal\/)/;
 
-function concretizeRoutePath(p: string): string {
-  return p.replace(/\{[^}]+\}|:[a-zA-Z0-9_]+/g, "proofgate_probe_id");
+/**
+ * Replaces path parameters with realistic values (valid UUID v4 or integer)
+ * so routes with UUID/numeric validators reach real auth & handler logic instead
+ * of failing early with 400 Invalid UUID.
+ */
+export function concretizeRoutePath(p: string): string {
+  return p.replace(/\{([^}]+)\}|:([a-zA-Z0-9_]+)/g, (_full, braceName, colonName) => {
+    const name = String(braceName || colonName || "").toLowerCase();
+    if (/^(num|number|page|index|count|pr|pr_?number|port|year|month|day)$/.test(name)) {
+      return "999999";
+    }
+    return "00000000-0000-4000-8000-000000000001";
+  });
 }
 
 function buildCurl(method: string, url: string, body?: string, cookieHeader?: string): string {
@@ -104,7 +115,7 @@ export async function probeUnauthenticatedApiRoutes(
 }
 
 /**
- * Layer 2 API Probe: Send malformed JSON & wrong-type payloads to changed mutating routes
+ * Layer 2 API Probe: Send 5 distinct adversarial/boundary JSON payloads to changed mutating routes
  * (authenticated when session cookies are available) to prove clean 4xx validation and zero 500 panics / stack traces.
  */
 export async function probeMalformedInputs(
@@ -119,6 +130,15 @@ export async function probeMalformedInputs(
   const payloads: Array<{ label: string; body: string }> = [
     { label: "malformed-json", body: '{"proofgate_fuzz": ' },
     { label: "wrong-types", body: JSON.stringify({ id: [1, 2, 3], name: { nested: true }, email: 999999 }) },
+    { label: "null-negative-boundary", body: JSON.stringify({ id: null, name: "", email: null, amount: -1, limit: -999 }) },
+    {
+      label: "prototype-pollution",
+      body: '{"__proto__":{"isAdmin":true},"constructor":{"prototype":{"role":"owner"}},"role":"admin"}',
+    },
+    {
+      label: "oversized-unicode",
+      body: JSON.stringify({ name: "A".repeat(2048) + "\u0000🔥", limit: 999999999999999 }),
+    },
   ];
 
   const targets = discovered.filter(
@@ -197,9 +217,10 @@ export async function probeMalformedInputs(
 }
 
 /**
- * Layer 3 API Probe: Cross-Tenant IDOR isolation check.
- * Proves that a resource accessible to Tenant/User A (2xx) is strictly rejected (403/404)
- * when requested with Tenant/User B's valid session cookie.
+ * Layer 3 API Probe: Cross-Tenant IDOR isolation check with mandatory User B control check.
+ * First verifies User B's session is genuinely authenticated (returns 200 on control endpoint)
+ * so an expired/broken User B cookie can NEVER produce a false-green 401 IDOR pass.
+ * Then proves Tenant A's resource (2xx) is strictly rejected (403/404) for Tenant B.
  */
 export async function probeCrossTenantIdor(
   baseUrl: string,
@@ -213,6 +234,54 @@ export async function probeCrossTenantIdor(
 
   const base = baseUrl.replace(/\/+$/, "");
   const results: IdorProbeResult[] = [];
+
+  // Mandatory User B liveness control check: confirm User B's session is genuinely authenticated!
+  const controlPaths = config.secondUserControlPath
+    ? [config.secondUserControlPath]
+    : ["/api/v1/auth/me", "/api/v1/me"];
+  let userBAuthenticated = false;
+  let allDefaultsNotFound = !config.secondUserControlPath;
+  let lastControlStatus = 0;
+  let lastControlPath = controlPaths[0];
+
+  for (const cp of controlPaths) {
+    lastControlPath = cp;
+    try {
+      const ctrlRes = await fetch(`${base}${cp.startsWith("/") ? cp : "/" + cp}`, {
+        method: "GET",
+        headers: { Cookie: secondUserCookieHeader },
+      });
+      lastControlStatus = ctrlRes.status;
+      if (ctrlRes.status >= 200 && ctrlRes.status < 300) {
+        userBAuthenticated = true;
+        allDefaultsNotFound = false;
+        break;
+      }
+      if (ctrlRes.status !== 404) {
+        allDefaultsNotFound = false;
+        break;
+      }
+    } catch {
+      allDefaultsNotFound = false;
+      lastControlStatus = 0;
+    }
+  }
+
+  if (!userBAuthenticated && !allDefaultsNotFound) {
+    return configured.map((probe) => {
+      const method = (probe.method || "GET").toUpperCase();
+      const url = `${base}${probe.path.startsWith("/") ? probe.path : "/" + probe.path}`;
+      return {
+        method,
+        path: probe.path,
+        url,
+        ownerStatus: 0,
+        secondUserStatus: lastControlStatus,
+        passed: false,
+        note: `IDOR PROBE INVALID: User B control check (${lastControlPath}) returned HTTP ${lastControlStatus} — User B session is not authenticated, so a 401 cannot prove cross-tenant isolation.`,
+      };
+    });
+  }
 
   for (const probe of configured) {
     const method = (probe.method || "GET").toUpperCase();
@@ -228,7 +297,8 @@ export async function probeCrossTenantIdor(
       });
 
       const ownerOk = ownerRes.status >= 200 && ownerRes.status < 300;
-      const secondBlocked = secondRes.status === 403 || secondRes.status === 404 || secondRes.status === 401;
+      // With User B's session proven live above, only 403/404 proves tenant authorization isolation (not 401).
+      const secondBlocked = secondRes.status === 403 || secondRes.status === 404;
       const passed = ownerOk && secondBlocked;
 
       results.push({
@@ -241,7 +311,9 @@ export async function probeCrossTenantIdor(
         note: !ownerOk
           ? `Owner session could not access target resource (HTTP ${ownerRes.status}); verify idorProbes path`
           : secondBlocked
-          ? `Tenant isolation verified: Owner HTTP ${ownerRes.status}, User B rejected with HTTP ${secondRes.status}`
+          ? `Tenant isolation verified (User B session active): Owner HTTP ${ownerRes.status}, User B rejected with HTTP ${secondRes.status}`
+          : secondRes.status === 401
+          ? `IDOR AMBIGUOUS: User B got HTTP 401 despite passing control check — verify session scoping`
           : `CROSS-TENANT IDOR LEAK: User B accessed Owner's resource with HTTP ${secondRes.status}!`,
         curlRepro: passed ? undefined : buildCurl(method, url, undefined, secondUserCookieHeader),
       });

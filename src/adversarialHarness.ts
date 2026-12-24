@@ -102,6 +102,17 @@ function startFixtureApp(mode: "base" | "buggy-head" | "fixed-head"): Promise<Se
         return;
       }
 
+      if (req.method === "GET" && u.pathname === "/api/v1/auth/me") {
+        if (!user) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ email: user }));
+        return;
+      }
+
       // Bug 3: Cross-tenant IDOR leak on Alice's invoice when Bob requests it
       if (req.method === "GET" && u.pathname === "/api/v1/invoices/inv_alice") {
         if (!user) {

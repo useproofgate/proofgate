@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fetchCloudInvariants, renderHostedThumbnailsMarkdown, uploadCanaryToCloud, uploadProofPacketToCloud } from "./cloud/uploader.js";
 import { upsertGitHubPrComment } from "./github/comment.js";
-import { analyzeSemanticRepoDiff } from "./graph/index.js";
+import { analyzeSemanticRepoDiff, getRepoUnifiedDiff, parseUnifiedDiffHunks } from "./graph/index.js";
 import { loadPinnedInvariants, pinInvariant, removePinnedInvariant } from "./graph/pinnedInvariants.js";
+import { verifyAddedDependencies } from "./graph/supplyChain.js";
 import { runInitWizard } from "./init/initWizard.js";
 import { formatAgentJson, startMcpStdioServer } from "./mcp/server.js";
 import { computeVerdict, renderMarkdownReport, renderTriageSummary, writeProofPacket } from "./reportGenerator.js";
@@ -17,6 +18,8 @@ import {
 } from "./verifier/apiProber.js";
 import { verifyRoutesWithBrowserEngine } from "./verifier/browserEngine.js";
 import { saveMoneyPathToConfig } from "./verifier/moneyPaths.js";
+import { runChangedLineMutationGate } from "./verifier/mutationGate.js";
+import { runPostgresMigrationDryRun } from "./verifier/postgresDryRun.js";
 import { runSmokeCanary } from "./verifier/smokeCanary.js";
 
 interface CliOpts {
@@ -37,6 +40,10 @@ interface CliOpts {
   emitPlaywright?: string;
   stormThreshold?: number;
   skipBrowser: boolean;
+  skipSupplyChain: boolean;
+  mutate: boolean;
+  testCommand?: string;
+  pgUrl?: string;
   postPrComment: boolean;
   githubRepo?: string;
   prNumber?: number;
@@ -92,8 +99,12 @@ Options (check):
   --base-url <url>             Optional base URL for Before-vs-After pixel diffing
   --routes <r1,r2>             Explicit routes to verify (otherwise traced via AST import graph)
   --format human|agent-json    Output compact 4-signal triage or structured agent-json
+  --mutate                     Run Differential Changed-Line Mutation Gate against project test suite
+  --test-cmd <cmd>             Explicit test command for --mutate (auto-detected if omitted)
+  --pg-url <dsn>               Postgres DSN for live disposable-schema migration dry-run
   --upload                     Upload Proof Packet to ProofGate Cloud (uses PROOFGATE_TOKEN)
-  --skip-browser               Run Anti-Cheat / AST / SQL / Pinned Invariants only`);
+  --skip-browser               Run Anti-Cheat / AST / SQL / Pinned Invariants only
+  --skip-supply-chain          Skip live npm/PyPI/Go proxy slopsquatting check`);
 }
 
 function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
@@ -109,6 +120,8 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     routes: [],
     healthPaths: [],
     skipBrowser: false,
+    skipSupplyChain: false,
+    mutate: false,
     postPrComment: false,
     upload: false,
     format: "human",
@@ -137,6 +150,10 @@ function parseArgs(argv: string[]): { cmd: string; opts: CliOpts } {
     else if (a === "--config") opts.configPath = path.resolve(next());
     else if (a === "--emit-playwright") opts.emitPlaywright = path.resolve(next());
     else if (a === "--skip-browser") opts.skipBrowser = true;
+    else if (a === "--skip-supply-chain") opts.skipSupplyChain = true;
+    else if (a === "--mutate") opts.mutate = true;
+    else if (a === "--test-cmd") opts.testCommand = next();
+    else if (a === "--pg-url") opts.pgUrl = next();
     else if (a === "--post-pr-comment") opts.postPrComment = true;
     else if (a === "--github-repo") opts.githubRepo = next();
     else if (a === "--pr-number") opts.prNumber = Number(next()) || undefined;
@@ -339,6 +356,56 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     console.log(`Building AST Semantic Change Graph (${opts.base}..${opts.head}) in ${opts.repo}...`);
   }
   const diff = analyzeSemanticRepoDiff(opts.repo, opts.base, opts.head, config, cloudInvariants);
+  const unifiedDiff = getRepoUnifiedDiff(opts.repo, opts.base, opts.head);
+
+  // Live Dependency & Slopsquatting Supply-Chain Verifier (npm / PyPI / Go proxy)
+  if (!opts.skipSupplyChain) {
+    const sc = await verifyAddedDependencies(unifiedDiff);
+    if (sc.findings.length > 0) {
+      diff.findings.push(...sc.findings);
+    }
+  }
+
+  // Optional Disposable Postgres Migration Dry-Run (when .sql migrations changed & PG DSN provided)
+  const changedSqlFiles = diff.files
+    .filter((f) => f.status !== "D" && /\.sql$/i.test(f.path))
+    .map((f) => f.path);
+  let migrationDryRuns: ProofPacket["migrationDryRuns"] = [];
+  if (changedSqlFiles.length > 0 && (opts.pgUrl || process.env.PROOFGATE_DRY_RUN_DB_URL)) {
+    if (opts.format !== "agent-json") {
+      console.log(`Running Disposable Postgres Migration Dry-Run on ${changedSqlFiles.length} SQL file(s)...`);
+    }
+    const dryRun = runPostgresMigrationDryRun({
+      repoPath: opts.repo,
+      baseRef: opts.base,
+      headRef: opts.head,
+      changedSqlFiles,
+      pgUrl: opts.pgUrl,
+    });
+    migrationDryRuns = dryRun.results;
+    if (dryRun.findings.length > 0) {
+      diff.findings.push(...dryRun.findings);
+    }
+  }
+
+  // Optional Differential Changed-Line Mutation Gate (--mutate or config.mutationCheck)
+  let mutations: ProofPacket["mutations"];
+  if (opts.mutate || config.mutationCheck) {
+    const { addedLinesByFile } = parseUnifiedDiffHunks(unifiedDiff, diff.files, config);
+    if (opts.format !== "agent-json") {
+      console.log(`Running Differential Changed-Line Mutation Gate...`);
+    }
+    const mutOut = runChangedLineMutationGate({
+      repoPath: opts.repo,
+      addedLinesByFile,
+      testCommand: opts.testCommand || config.testCommand,
+    });
+    mutations = mutOut.result;
+    if (mutOut.findings.length > 0) {
+      diff.findings.push(...mutOut.findings);
+    }
+  }
+
   if (opts.format !== "agent-json") {
     console.log(
       `  ${diff.files.length} files (+${diff.totalAdded}/-${diff.totalRemoved}), ${diff.findings.length} AST/Anti-Cheat/SQL finding(s), ${diff.changedApiRoutes.length} API route(s), ${diff.routeImpacts.length} AST-traced UI route(s)`
@@ -422,10 +489,12 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
     fuzzProbes,
     idorProbes,
     moneyPaths,
+    mutations,
+    migrationDryRuns,
     routes,
   };
-  const { verdict, summary } = computeVerdict(partial);
-  const packet: ProofPacket = { ...partial, verdict, summary };
+  const { verdict, summary, ledger } = computeVerdict(partial);
+  const packet: ProofPacket = { ...partial, verdict, summary, ledger };
 
   if (opts.emitPlaywright) {
     packet.emittedSpecPath = emitPlaywrightSpec(opts.emitPlaywright, packet);

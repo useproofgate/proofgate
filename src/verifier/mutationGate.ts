@@ -1,0 +1,394 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+import type { InvariantFinding, MutantOutcome, MutationGateResult } from "../types.js";
+import { isTestFilePath } from "../graph/tsGraph.js";
+
+export interface CodeMutant {
+  id: string;
+  file: string;
+  line: number;
+  operator: string;
+  start: number;
+  end: number;
+  before: string;
+  after: string;
+}
+
+function getScriptKind(file: string): ts.ScriptKind {
+  if (file.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (file.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  if (file.endsWith(".js") || file.endsWith(".mjs")) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+const BINARY_FLIPS: Partial<Record<ts.SyntaxKind, { op: string; replacement: string }>> = {
+  [ts.SyntaxKind.EqualsEqualsEqualsToken]: { op: "flip-equality", replacement: "!==" },
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken]: { op: "flip-equality", replacement: "===" },
+  [ts.SyntaxKind.EqualsEqualsToken]: { op: "flip-equality", replacement: "!=" },
+  [ts.SyntaxKind.ExclamationEqualsToken]: { op: "flip-equality", replacement: "==" },
+  [ts.SyntaxKind.LessThanToken]: { op: "flip-comparison", replacement: ">=" },
+  [ts.SyntaxKind.LessThanEqualsToken]: { op: "flip-comparison", replacement: ">" },
+  [ts.SyntaxKind.GreaterThanToken]: { op: "flip-comparison", replacement: "<=" },
+  [ts.SyntaxKind.GreaterThanEqualsToken]: { op: "flip-comparison", replacement: "<" },
+  [ts.SyntaxKind.AmpersandAmpersandToken]: { op: "flip-logical", replacement: "||" },
+  [ts.SyntaxKind.BarBarToken]: { op: "flip-logical", replacement: "&&" },
+};
+
+function isInsideTypeOrImport(node: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (
+      ts.isImportDeclaration(cur) ||
+      ts.isExportDeclaration(cur) ||
+      ts.isTypeNode(cur) ||
+      ts.isInterfaceDeclaration(cur) ||
+      ts.isTypeAliasDeclaration(cur)
+    ) {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+/**
+ * Generates surgical AST-backed mutants strictly on changed non-test lines.
+ * Focuses on high-signal semantic flips (equality, boundary comparisons, logical operators,
+ * boolean literals, and `if` conditions) so execution stays fast and directly exposes
+ * unasserted / reward-hacked code paths.
+ */
+export function generateChangedLineMutants(
+  fileRel: string,
+  sourceText: string,
+  addedLines: Set<number>,
+  maxPerFile = 4
+): CodeMutant[] {
+  if (isTestFilePath(fileRel) || addedLines.size === 0) return [];
+  const mutants: CodeMutant[] = [];
+
+  if (/\.(ts|tsx|js|jsx|mts|mjs)$/.test(fileRel)) {
+    const sf = ts.createSourceFile(fileRel, sourceText, ts.ScriptTarget.Latest, true, getScriptKind(fileRel));
+    const getLine = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+
+    function visit(node: ts.Node) {
+      if (mutants.length >= maxPerFile) return;
+
+      if (ts.isBinaryExpression(node) && !isInsideTypeOrImport(node)) {
+        const flip = BINARY_FLIPS[node.operatorToken.kind];
+        if (flip) {
+          const line = getLine(node.operatorToken.getStart(sf));
+          if (addedLines.has(line)) {
+            const start = node.operatorToken.getStart(sf);
+            const end = node.operatorToken.getEnd();
+            mutants.push({
+              id: `mut:${fileRel}:${line}:${mutants.length + 1}`,
+              file: fileRel,
+              line,
+              operator: flip.op,
+              start,
+              end,
+              before: sourceText.slice(start, end),
+              after: flip.replacement,
+            });
+            return;
+          }
+        }
+      }
+
+      if (ts.isIfStatement(node) && !isInsideTypeOrImport(node)) {
+        const cond = node.expression;
+        const line = getLine(cond.getStart(sf));
+        if (addedLines.has(line)) {
+          const start = cond.getStart(sf);
+          const end = cond.getEnd();
+          const before = sourceText.slice(start, end);
+          // Avoid duplicating if we already mutated an inner operator on this exact line
+          if (!mutants.some((m) => m.line === line)) {
+            mutants.push({
+              id: `mut:${fileRel}:${line}:${mutants.length + 1}`,
+              file: fileRel,
+              line,
+              operator: "negate-if-condition",
+              start,
+              end,
+              before,
+              after: `!(${before})`,
+            });
+            return;
+          }
+        }
+      }
+
+      if (
+        (node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) &&
+        !isInsideTypeOrImport(node)
+      ) {
+        const line = getLine(node.getStart(sf));
+        if (addedLines.has(line) && !mutants.some((m) => m.line === line)) {
+          const start = node.getStart(sf);
+          const end = node.getEnd();
+          const before = node.kind === ts.SyntaxKind.TrueKeyword ? "true" : "false";
+          mutants.push({
+            id: `mut:${fileRel}:${line}:${mutants.length + 1}`,
+            file: fileRel,
+            line,
+            operator: "flip-boolean",
+            start,
+            end,
+            before,
+            after: before === "true" ? "false" : "true",
+          });
+          return;
+        }
+      }
+
+      ts.forEachChild(node, visit);
+    }
+    visit(sf);
+    return mutants;
+  }
+
+  // Go changed-line mutator (skips comments/strings)
+  if (fileRel.endsWith(".go")) {
+    const lines = sourceText.split("\n");
+    let offset = 0;
+    const goSwaps: Array<[RegExp, string, string]> = [
+      [/ == /, " != ", "flip-equality"],
+      [/ != /, " == ", "flip-equality"],
+      [/ >= /, " < ", "flip-comparison"],
+      [/ <= /, " > ", "flip-comparison"],
+      [/ && /, " || ", "flip-logical"],
+      [/ \|\| /, " && ", "flip-logical"],
+      [/\breturn true\b/, "return false", "flip-boolean"],
+      [/\breturn false\b/, "return true", "flip-boolean"],
+    ];
+
+    for (let i = 0; i < lines.length && mutants.length < maxPerFile; i++) {
+      const lineNo = i + 1;
+      const lineText = lines[i];
+      const trimmed = lineText.trim();
+      if (addedLines.has(lineNo) && trimmed && !trimmed.startsWith("//") && !trimmed.startsWith("import")) {
+        for (const [re, repl, op] of goSwaps) {
+          const m = re.exec(lineText);
+          if (m && m.index !== undefined) {
+            const start = offset + m.index;
+            const end = start + m[0].length;
+            mutants.push({
+              id: `mut:${fileRel}:${lineNo}:${mutants.length + 1}`,
+              file: fileRel,
+              line: lineNo,
+              operator: op,
+              start,
+              end,
+              before: m[0].trim(),
+              after: repl.trim(),
+            });
+            break;
+          }
+        }
+      }
+      offset += lineText.length + 1;
+    }
+  }
+
+  return mutants;
+}
+
+export function detectProjectTestCommand(repoPath: string, explicit?: string): string | null {
+  if (explicit && explicit.trim()) return explicit.trim();
+
+  const pkgPath = path.join(repoPath, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+        scripts?: Record<string, string>;
+      };
+      if (pkg.scripts?.test && !pkg.scripts.test.includes("no test specified")) {
+        return "npm test";
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (fs.existsSync(path.join(repoPath, "go.mod"))) {
+    return "go test ./...";
+  }
+  if (fs.existsSync(path.join(repoPath, "api/go.mod"))) {
+    return "cd api && go test ./...";
+  }
+  if (fs.existsSync(path.join(repoPath, "web/package.json"))) {
+    return "cd web && npm test";
+  }
+  return null;
+}
+
+function defaultRunTestCommand(repoPath: string, cmd: string, timeoutMs = 25_000): boolean {
+  const res = spawnSync(cmd, {
+    cwd: repoPath,
+    shell: true,
+    stdio: "pipe",
+    timeout: timeoutMs,
+    env: { ...process.env, CI: "true" },
+  });
+  return res.status === 0;
+}
+
+/**
+ * Differential Changed-Line Mutation Gate.
+ * Mutates only newly changed production lines, executes the project's test command,
+ * always restores original source files in `finally`, and flags surviving mutants as
+ * blocking "Test Theater / Reward Hacking" findings.
+ */
+export function runChangedLineMutationGate(opts: {
+  repoPath: string;
+  addedLinesByFile: Map<string, Set<number>>;
+  testCommand?: string;
+  maxMutants?: number;
+  runTestFn?: (repoPath: string, cmd: string) => boolean;
+}): { result: MutationGateResult; findings: InvariantFinding[] } {
+  const testCommand = detectProjectTestCommand(opts.repoPath, opts.testCommand);
+  if (!testCommand) {
+    return {
+      result: {
+        testCommand: "(none detected)",
+        mutantsGenerated: 0,
+        mutantsKilled: 0,
+        mutantsSurvived: 0,
+        killRatePct: 100,
+        passed: true,
+        outcomes: [],
+      },
+      findings: [],
+    };
+  }
+
+  const maxMutants = opts.maxMutants ?? 8;
+  const runTest = opts.runTestFn ?? defaultRunTestCommand;
+
+  const allMutants: CodeMutant[] = [];
+  for (const [fileRel, addedLines] of opts.addedLinesByFile.entries()) {
+    if (allMutants.length >= maxMutants) break;
+    if (isTestFilePath(fileRel)) continue;
+    const abs = path.join(opts.repoPath, fileRel);
+    if (!fs.existsSync(abs)) continue;
+    let src: string;
+    try {
+      src = fs.readFileSync(abs, "utf8");
+    } catch {
+      continue;
+    }
+    const perFile = generateChangedLineMutants(fileRel, src, addedLines, Math.min(4, maxMutants - allMutants.length));
+    allMutants.push(...perFile);
+  }
+
+  if (allMutants.length === 0) {
+    return {
+      result: {
+        testCommand,
+        mutantsGenerated: 0,
+        mutantsKilled: 0,
+        mutantsSurvived: 0,
+        killRatePct: 100,
+        passed: true,
+        outcomes: [],
+      },
+      findings: [],
+    };
+  }
+
+  // Verify baseline tests pass before mutating so broken baseline tests aren't misreported as killed mutants
+  const baselinePassed = runTest(opts.repoPath, testCommand);
+  if (!baselinePassed) {
+    return {
+      result: {
+        testCommand,
+        mutantsGenerated: allMutants.length,
+        mutantsKilled: 0,
+        mutantsSurvived: 0,
+        killRatePct: 0,
+        passed: false,
+        outcomes: [],
+      },
+      findings: [
+        {
+          id: "mutation:baseline-tests-failed",
+          severity: "blocker",
+          category: "mutation",
+          file: "(test suite)",
+          title: "Mutation Gate: Baseline test suite failed before mutating",
+          detail: `Command "${testCommand}" exited non-zero on unmodified code. Fix failing tests first.`,
+        },
+      ],
+    };
+  }
+
+  const outcomes: MutantOutcome[] = [];
+  const findings: InvariantFinding[] = [];
+  let killed = 0;
+  let survived = 0;
+
+  for (const mut of allMutants) {
+    const abs = path.join(opts.repoPath, mut.file);
+    const original = fs.readFileSync(abs, "utf8");
+    const mutated = original.slice(0, mut.start) + mut.after + original.slice(mut.end);
+    const started = Date.now();
+    let status: MutantOutcome["status"];
+
+    try {
+      fs.writeFileSync(abs, mutated, "utf8");
+      const testsStillPassed = runTest(opts.repoPath, testCommand);
+      if (testsStillPassed) {
+        status = "survived";
+        survived++;
+        findings.push({
+          id: `mutation:survived:${mut.file}:${mut.line}`,
+          severity: "blocker",
+          category: "mutation",
+          file: mut.file,
+          line: mut.line,
+          title: `Surviving Mutant (${mut.operator}): Tests still passed after flipping "${mut.before}" → "${mut.after}"`,
+          detail: `Changed logic at ${mut.file}:${mut.line} is not genuinely asserted by "${testCommand}". Strengthen tests so breaking this condition fails the suite.`,
+          snippet: `${mut.before}  ==>  ${mut.after}`,
+        });
+      } else {
+        status = "killed";
+        killed++;
+      }
+    } catch {
+      status = "error";
+    } finally {
+      // ALWAYS restore original file byte-for-byte
+      fs.writeFileSync(abs, original, "utf8");
+    }
+
+    outcomes.push({
+      id: mut.id,
+      file: mut.file,
+      line: mut.line,
+      operator: mut.operator,
+      before: mut.before,
+      after: mut.after,
+      status,
+      durationMs: Date.now() - started,
+    });
+  }
+
+  const total = outcomes.length;
+  const killRatePct = total > 0 ? Math.round((killed / total) * 1000) / 10 : 100;
+
+  return {
+    result: {
+      testCommand,
+      mutantsGenerated: total,
+      mutantsKilled: killed,
+      mutantsSurvived: survived,
+      killRatePct,
+      passed: survived === 0,
+      outcomes,
+    },
+    findings,
+  };
+}

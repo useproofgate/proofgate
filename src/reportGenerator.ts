@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ProofPacket, Verdict } from "./types.js";
+import type { ProofPacket, Verdict, VerificationLedger } from "./types.js";
 
 function escHtml(s: string): string {
   return s
@@ -10,10 +10,79 @@ function escHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+export function buildVerificationLedger(
+  packet: Omit<ProofPacket, "verdict" | "summary">
+): VerificationLedger {
+  if (packet.ledger) return packet.ledger;
+
+  const requiredChecks: string[] = ["static-ast-anticheat"];
+  const executedChecks: string[] = ["static-ast-anticheat"];
+  const skippedChecks: Array<{ check: string; reason: string }> = [];
+  const unverifiedReasons: string[] = [];
+
+  const isStaticOnly = !packet.baseUrl || packet.baseUrl === "(static-only)";
+  const hasUiRoutes = packet.routes.length > 0;
+  const hasApiProbes =
+    packet.authProbes.length > 0 ||
+    packet.fuzzProbes.length > 0 ||
+    packet.idorProbes.length > 0;
+  const hasMoneyPaths = (packet.moneyPaths ?? []).length > 0;
+  const hasMutations = Boolean(packet.mutations && packet.mutations.mutantsGenerated > 0);
+  const hasMigrationDryRun = (packet.migrationDryRuns ?? []).length > 0;
+
+  if (hasUiRoutes) {
+    requiredChecks.push("browser-routes");
+    executedChecks.push("browser-routes");
+  } else if (isStaticOnly) {
+    skippedChecks.push({ check: "browser-routes", reason: "No live --url supplied (static-only mode)" });
+    unverifiedReasons.push("0 live browser routes verified (run with --url)");
+  }
+
+  if (hasApiProbes) {
+    requiredChecks.push("api-boundary-probes");
+    executedChecks.push("api-boundary-probes");
+  } else if (packet.diff.changedApiRoutes.length > 0 && isStaticOnly) {
+    skippedChecks.push({
+      check: "api-boundary-probes",
+      reason: `${packet.diff.changedApiRoutes.length} changed API route(s) not probed without --url`,
+    });
+    unverifiedReasons.push(`${packet.diff.changedApiRoutes.length} API route(s) unprobed`);
+  }
+
+  if (hasMoneyPaths) {
+    requiredChecks.push("living-money-paths");
+    executedChecks.push("living-money-paths");
+  }
+
+  if (hasMutations) {
+    requiredChecks.push("changed-line-mutation-gate");
+    executedChecks.push("changed-line-mutation-gate");
+  }
+
+  if (hasMigrationDryRun) {
+    requiredChecks.push("postgres-migration-dry-run");
+    executedChecks.push("postgres-migration-dry-run");
+  }
+
+  const baselineCompared = packet.routes.some(
+    (r) => Boolean(r.desktop.visualDiff || r.mobile.visualDiff)
+  );
+
+  return {
+    requiredChecks,
+    executedChecks,
+    skippedChecks,
+    unverifiedReasons,
+    baselineCompared,
+  };
+}
+
 export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">): {
   verdict: Verdict;
   summary: string;
+  ledger: VerificationLedger;
 } {
+  const ledger = buildVerificationLedger(packet);
   const blockers = packet.diff.findings.filter((f) => f.severity === "blocker").length;
   const warnings = packet.diff.findings.filter((f) => f.severity === "warning").length;
   const failedAuthProbes = packet.authProbes.filter((p) => !p.passed).length;
@@ -21,6 +90,8 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
   const failedIdorProbes = packet.idorProbes.filter((p) => !p.passed).length;
   const failedMoneyPaths = (packet.moneyPaths ?? []).filter((m) => !m.passed).length;
   const failedRoutes = packet.routes.filter((r) => !r.passed).length;
+  const failedMutations = packet.mutations && !packet.mutations.passed ? packet.mutations.mutantsSurvived : 0;
+  const failedMigrations = (packet.migrationDryRuns ?? []).filter((m) => !m.passed).length;
   const modalWarnings = packet.routes.reduce(
     (sum, r) => sum + r.desktop.modalsTested.filter((m) => m.issues.length > 0).length,
     0
@@ -43,7 +114,9 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     failedFuzzProbes > 0 ||
     failedIdorProbes > 0 ||
     failedMoneyPaths > 0 ||
-    failedRoutes > 0
+    failedRoutes > 0 ||
+    failedMutations > 0 ||
+    failedMigrations > 0
   ) {
     const parts: string[] = [];
     if (blockers > 0) parts.push(`${blockers} static/AST/anti-cheat blocker(s)`);
@@ -52,28 +125,54 @@ export function computeVerdict(packet: Omit<ProofPacket, "verdict" | "summary">)
     if (failedFuzzProbes > 0) parts.push(`${failedFuzzProbes} API 500-crash/stack-leak failure(s)`);
     if (failedIdorProbes > 0) parts.push(`${failedIdorProbes} cross-tenant IDOR leak(s)`);
     if (failedRoutes > 0) parts.push(`${failedRoutes}/${packet.routes.length} route(s) failed browser verification`);
+    if (failedMutations > 0) parts.push(`${failedMutations} surviving changed-line mutant(s) (weak test coverage)`);
+    if (failedMigrations > 0) parts.push(`${failedMigrations} Postgres migration dry-run failure(s)`);
     return {
       verdict: "BLOCK",
       summary: `Blocked: ${parts.join(", ")}. Fix before shipping.`,
+      ledger,
     };
   }
 
   const totalWarns = warnings + modalWarnings + mobileTapWarnings + softA11yWarnings;
+  const runtimeChecksExecuted =
+    packet.routes.length +
+    packet.authProbes.length +
+    packet.fuzzProbes.length +
+    packet.idorProbes.length +
+    (packet.moneyPaths ?? []).length +
+    (packet.mutations?.mutantsGenerated ?? 0) +
+    (packet.migrationDryRuns ?? []).length;
+
+  // Never falsely report PASS when zero runtime checks actually executed!
+  if (runtimeChecksExecuted === 0) {
+    const warnNote = totalWarns > 0 ? ` (${totalWarns} static warning(s))` : "";
+    return {
+      verdict: "UNVERIFIED",
+      summary: `Static checks passed with 0 blockers${warnNote}, but 0 live runtime checks executed (pass --url, --mutate, or --pg-url for runtime proof).`,
+      ledger,
+    };
+  }
+
   if (totalWarns > 0) {
     return {
       verdict: "WARN",
       summary: `Verified ${packet.routes.length} route(s), ${packet.authProbes.length} auth probe(s), and ${packet.fuzzProbes.length} fuzz probe(s) with 0 blockers and ${totalWarns} warning(s).`,
+      ledger,
     };
   }
 
   return {
     verdict: "PASS",
     summary: `All ${packet.routes.length} route(s), ${(packet.moneyPaths ?? []).length} money path(s), ${packet.authProbes.length} auth probe(s), ${packet.fuzzProbes.length} fuzz probe(s), ${packet.idorProbes.length} IDOR probe(s), and anti-cheat/AST invariants passed.`,
+    ledger,
   };
 }
 
 /**
  * 10-Second "Safe to Ship?" Triage View (4 blunt signals for high-velocity shipping).
+ * Strictly honest: never claims screens matched baseline if no baseline was compared,
+ * and never claims runtime checks passed if 0 runtime checks ran.
  */
 export function renderTriageSummary(packet: ProofPacket): string {
   const brokenCount =
@@ -81,28 +180,74 @@ export function renderTriageSummary(packet: ProofPacket): string {
     (packet.moneyPaths ?? []).filter((m) => !m.passed).length +
     packet.authProbes.filter((p) => !p.passed).length +
     packet.fuzzProbes.filter((p) => !p.passed).length +
-    packet.idorProbes.filter((p) => !p.passed).length;
+    packet.idorProbes.filter((p) => !p.passed).length +
+    (packet.migrationDryRuns ?? []).filter((m) => !m.passed).length +
+    (packet.mutations && !packet.mutations.passed ? packet.mutations.mutantsSurvived : 0);
+
+  const runtimeExecuted =
+    packet.routes.length +
+    (packet.moneyPaths ?? []).length +
+    packet.authProbes.length +
+    packet.fuzzProbes.length +
+    packet.idorProbes.length +
+    (packet.migrationDryRuns ?? []).length +
+    (packet.mutations?.mutantsGenerated ?? 0);
 
   const cheatyFindings = packet.diff.findings.filter(
-    (f) => f.severity === "blocker" || f.category === "anticheat" || f.category === "invariant" || f.category === "security" || f.category === "auth"
+    (f) =>
+      f.severity === "blocker" ||
+      f.category === "anticheat" ||
+      f.category === "invariant" ||
+      f.category === "security" ||
+      f.category === "auth" ||
+      f.category === "supply-chain" ||
+      f.category === "mutation"
   );
+  const anyBaselineCompared = packet.routes.some((r) => Boolean(r.desktop.visualDiff || r.mobile.visualDiff));
   const changedScreens = packet.routes
     .filter((r) => r.desktop.visualDiff?.changed)
     .map((r) => `${r.route} (${r.desktop.visualDiff?.diffPercent.toFixed(2)}%)`);
   const blindSpots = packet.diff.unverifiedFiles ?? [];
 
+  let signal1: string;
+  if (brokenCount > 0) {
+    signal1 = `YES — ${brokenCount} failure(s)`;
+  } else if (runtimeExecuted === 0) {
+    signal1 = "UNVERIFIED — 0 live browser/API/money-path checks executed";
+  } else {
+    signal1 = `NO — ${runtimeExecuted} runtime check(s) green`;
+  }
+
+  let signal3: string;
+  if (packet.routes.length === 0) {
+    signal3 = "SKIPPED — no browser routes captured";
+  } else if (!anyBaselineCompared) {
+    signal3 = `NO BASELINE — ${packet.routes.length} route(s) captured (pass --base-url or --upload to diff vs main)`;
+  } else if (changedScreens.length === 0) {
+    signal3 = "NONE — all verified screens matched baseline";
+  } else {
+    signal3 = changedScreens.join(", ");
+  }
+
   const lines = [
     `\nSafe to Ship?  ${packet.verdict}`,
-    `  1. Anything broken?         ${brokenCount === 0 ? "NO — routes, money paths & API boundaries green" : `YES — ${brokenCount} failure(s)`}`,
-    `  2. Cheaty / risky changes?  ${cheatyFindings.length === 0 ? "NO — 0 anti-cheat, env-drift, SQL, or invariant violations" : `YES — ${cheatyFindings.length} finding(s): ${cheatyFindings.slice(0, 2).map((f) => f.title).join("; ")}`}`,
-    `  3. Visually changed screens ${changedScreens.length === 0 ? "NONE — all screens matched baseline" : changedScreens.join(", ")}`,
+    `  1. Anything broken?         ${signal1}`,
+    `  2. Cheaty / risky changes?  ${cheatyFindings.length === 0 ? "NO — 0 anti-cheat, supply-chain, env-drift, SQL, or invariant violations" : `YES — ${cheatyFindings.length} finding(s): ${cheatyFindings.slice(0, 2).map((f) => f.title).join("; ")}`}`,
+    `  3. Visually changed screens ${signal3}`,
     `  4. Blind spots (0 hits)     ${blindSpots.length === 0 ? "NONE" : `${blindSpots.length} file(s): ${blindSpots.slice(0, 3).map((b) => b.path).join(", ")}`}`,
   ];
   return lines.join("\n");
 }
 
 export function renderMarkdownReport(packet: ProofPacket): string {
-  const icon = packet.verdict === "PASS" ? "✅" : packet.verdict === "WARN" ? "⚠️" : "🚫";
+  const icon =
+    packet.verdict === "PASS"
+      ? "✅"
+      : packet.verdict === "WARN"
+      ? "⚠️"
+      : packet.verdict === "UNVERIFIED"
+      ? "⚪"
+      : "🚫";
   const lines: string[] = [
     `# ${icon} ProofGate Verdict: **${packet.verdict}**`,
     "",
@@ -259,12 +404,20 @@ export function renderMarkdownReport(packet: ProofPacket): string {
 
 export function renderHtmlReport(packet: ProofPacket): string {
   const verdictColor =
-    packet.verdict === "PASS" ? "#15803D" : packet.verdict === "WARN" ? "#B45309" : "#B91C1C";
+    packet.verdict === "PASS"
+      ? "#15803D"
+      : packet.verdict === "WARN"
+      ? "#B45309"
+      : packet.verdict === "UNVERIFIED"
+      ? "#475569"
+      : "#B91C1C";
   const verdictBg =
     packet.verdict === "PASS"
       ? "rgba(21,128,61,0.11)"
       : packet.verdict === "WARN"
       ? "rgba(180,83,9,0.12)"
+      : packet.verdict === "UNVERIFIED"
+      ? "rgba(71,85,105,0.12)"
       : "rgba(185,28,28,0.11)";
 
   const routeCards = packet.routes

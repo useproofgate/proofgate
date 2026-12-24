@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { redactSecrets } from "../graph/redact.js";
 import type { PinnedInvariant, ProofPacket, SmokeCanaryResult } from "../types.js";
 
 export interface CloudUploadOptions {
@@ -22,6 +23,7 @@ export interface CloudUploadResult {
   run_id: string;
   verdict: string;
   summary: string;
+  content_hash?: string;
   review_url: string;
   receipt_url?: string;
   route_images: CloudRouteImage[];
@@ -166,8 +168,8 @@ export async function uploadProofPacketToCloud(
       file: f.file,
       line: f.line ?? 0,
       title: f.title,
-      detail: f.detail,
-      snippet: f.snippet ?? "",
+      detail: redactSecrets(f.detail),
+      snippet: redactSecrets(f.snippet ?? ""),
     })),
   };
 

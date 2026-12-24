@@ -3,21 +3,25 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fetchCloudInvariants } from "../cloud/uploader.js";
-import { analyzeSemanticRepoDiff } from "../graph/index.js";
+import { analyzeSemanticRepoDiff, getRepoUnifiedDiff, parseUnifiedDiffHunks } from "../graph/index.js";
 import { pinInvariant } from "../graph/pinnedInvariants.js";
+import { verifyAddedDependencies } from "../graph/supplyChain.js";
 import { computeVerdict } from "../reportGenerator.js";
-import type { ProofGateConfig, ProofPacket, RouteImpact } from "../types.js";
+import type { ProofGateConfig, ProofPacket, RouteImpact, VerificationLedger } from "../types.js";
 import {
   probeCrossTenantIdor,
   probeMalformedInputs,
   probeUnauthenticatedApiRoutes,
 } from "../verifier/apiProber.js";
 import { verifyRoutesWithBrowserEngine } from "../verifier/browserEngine.js";
+import { runChangedLineMutationGate } from "../verifier/mutationGate.js";
+import { runPostgresMigrationDryRun } from "../verifier/postgresDryRun.js";
 import { runSmokeCanary } from "../verifier/smokeCanary.js";
 
 export interface AgentSummaryOutput {
   verdict: ProofPacket["verdict"];
   summary: string;
+  ledger?: VerificationLedger;
   triage: {
     anythingBroken: boolean;
     cheatyOrRisky: boolean;
@@ -27,6 +31,8 @@ export interface AgentSummaryOutput {
   blockers: Array<{ kind: string; location: string; detail: string; repro?: string }>;
   warnings: Array<{ kind: string; location: string; detail: string }>;
   moneyPaths: Array<{ name: string; passed: boolean; failedStep?: string; error?: string }>;
+  mutations?: ProofPacket["mutations"];
+  migrationDryRuns?: ProofPacket["migrationDryRuns"];
   unverifiedSurface: Array<{ path: string; added: number; removed: number; reason: string }>;
   tracePaths: string[];
   verifiedRoutes: string[];
@@ -117,6 +123,7 @@ export function formatAgentJson(packet: ProofPacket): AgentSummaryOutput {
   return {
     verdict: packet.verdict,
     summary: packet.summary,
+    ledger: packet.ledger,
     triage: {
       anythingBroken,
       cheatyOrRisky,
@@ -131,6 +138,8 @@ export function formatAgentJson(packet: ProofPacket): AgentSummaryOutput {
       failedStep: m.failedStep?.target,
       error: m.failedStep?.error,
     })),
+    mutations: packet.mutations,
+    migrationDryRuns: packet.migrationDryRuns,
     unverifiedSurface: packet.diff.unverifiedFiles ?? [],
     tracePaths,
     verifiedRoutes: packet.routes.map((r) => r.route),
@@ -210,6 +219,8 @@ export function startMcpStdioServer(): void {
                   head: { type: "string", description: "Head ref or WORKTREE (default WORKTREE)" },
                   url: { type: "string", description: "Optional live local URL for browser, money-path & API verification" },
                   loginEmail: { type: "string", description: "Optional email to sign in before auditing" },
+                  mutate: { type: "boolean", description: "Run Differential Changed-Line Mutation Gate against project test suite" },
+                  pgUrl: { type: "string", description: "Optional Postgres DSN for live disposable-schema migration dry-run" },
                 },
                 required: ["repo"],
               },
@@ -342,6 +353,39 @@ export function startMcpStdioServer(): void {
           const cloudUrl = process.env.PROOFGATE_CLOUD_URL || "https://app.proofgate.dev";
           const cloudInvariants = cloudTok ? await fetchCloudInvariants({ cloudUrl, token: cloudTok }) : [];
           const diff = analyzeSemanticRepoDiff(repo, base, head, config, cloudInvariants);
+          const unifiedDiff = getRepoUnifiedDiff(repo, base, head);
+          const sc = await verifyAddedDependencies(unifiedDiff);
+          if (sc.findings.length > 0) diff.findings.push(...sc.findings);
+
+          const changedSqlFiles = diff.files
+            .filter((f) => f.status !== "D" && /\.sql$/i.test(f.path))
+            .map((f) => f.path);
+          let migrationDryRuns: ProofPacket["migrationDryRuns"] = [];
+          const pgUrl = args.pgUrl ? String(args.pgUrl) : process.env.PROOFGATE_DRY_RUN_DB_URL;
+          if (changedSqlFiles.length > 0 && pgUrl) {
+            const dryRun = runPostgresMigrationDryRun({
+              repoPath: repo,
+              baseRef: base,
+              headRef: head,
+              changedSqlFiles,
+              pgUrl,
+            });
+            migrationDryRuns = dryRun.results;
+            diff.findings.push(...dryRun.findings);
+          }
+
+          let mutations: ProofPacket["mutations"];
+          if (Boolean(args.mutate) || config.mutationCheck) {
+            const { addedLinesByFile } = parseUnifiedDiffHunks(unifiedDiff, diff.files, config);
+            const mutOut = runChangedLineMutationGate({
+              repoPath: repo,
+              addedLinesByFile,
+              testCommand: config.testCommand,
+            });
+            mutations = mutOut.result;
+            diff.findings.push(...mutOut.findings);
+          }
+
           let routes: ProofPacket["routes"] = [];
           let moneyPaths: ProofPacket["moneyPaths"] = [];
           let authProbes: ProofPacket["authProbes"] = [];
@@ -372,6 +416,8 @@ export function startMcpStdioServer(): void {
             fuzzProbes,
             idorProbes,
             moneyPaths,
+            mutations,
+            migrationDryRuns,
             routes,
           };
           const packet: ProofPacket = { ...partial, ...computeVerdict(partial) };
