@@ -13,6 +13,7 @@
   },
   "type": "module",
   "files": [
+    "assets",
     "dist",
     "LICENSE",
     "README.md",
