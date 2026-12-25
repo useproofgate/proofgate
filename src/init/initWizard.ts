@@ -128,7 +128,7 @@ jobs:
 
       # Replace this URL with your preview deploy URL, or boot your app locally in a step above.
       - name: Run ProofGate Verification
-        uses: jordanlumley/proofgate@v0.3
+        uses: useproofgate/proofgate@v0.3
         with:
           url: \${{ vars.PROOFGATE_PREVIEW_URL || 'http://127.0.0.1:${detection.defaultPort}' }}
           base-url: \${{ vars.PROOFGATE_BASE_URL || '' }}
