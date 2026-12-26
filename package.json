@@ -6,7 +6,7 @@
   "homepage": "https://useproofgate.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/useproofgate/proofgate.git"
+    "url": "git+https://github.com/useproofgate/proofgate.git"
   },
   "bugs": {
     "url": "https://github.com/useproofgate/proofgate/issues"
@@ -20,7 +20,7 @@
     "action.yml"
   ],
   "bin": {
-    "proofgate": "./dist/cli.js"
+    "proofgate": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
