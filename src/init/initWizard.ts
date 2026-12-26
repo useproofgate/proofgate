@@ -149,7 +149,7 @@ set -euo pipefail
 # and honestly reports UNVERIFIED runtime checks.
 BASE_REF="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo 'HEAD~1')"
 TARGET_URL="\${PROOFGATE_URL:-http://127.0.0.1:${defaultPort}}"
-PG_BIN="npx --yes @proofgate/cli"
+PG_BIN="npx --yes @useproofgate/cli"
 if command -v proofgate >/dev/null 2>&1; then
   PG_BIN="proofgate"
 fi

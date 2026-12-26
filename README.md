@@ -25,7 +25,7 @@ AI coding agents routinely ship `.skip()` tests, tautological `expect(true).toBe
 Run locally against a branch where an agent skipped a test, added an unasserted auth branch, and wrote an unsafe `NOT NULL` migration without a `DEFAULT`:
 
 ```text
-$ npx @proofgate/cli check --base main --head WORKTREE --skip-browser \
+$ npx @useproofgate/cli check --base main --head WORKTREE --skip-browser \
     --mutate --pg-url "$PROOFGATE_DRY_RUN_DB_URL"
 
 Running Disposable Postgres Migration Dry-Run on 1 SQL file(s)...
@@ -99,13 +99,13 @@ ProofGate Verdict: BLOCK
 
 ```bash
 # Detect stack/routes, write proofgate.json, and wire .githooks/pre-push safely
-npx @proofgate/cli init --hook
+npx @useproofgate/cli init --hook
 
 # Connect to Claude Code, Codex, or Cursor so the agent fixes failures before saying "done"
-claude mcp add proofgate -- npx @proofgate/cli mcp
+claude mcp add proofgate -- npx @useproofgate/cli mcp
 
 # Run locally against your dev server (+ optional mutation & throwaway Postgres dry-run)
-npx @proofgate/cli check \
+npx @useproofgate/cli check \
   --url http://127.0.0.1:5173 \
   --head WORKTREE \
   --mutate \
@@ -160,7 +160,7 @@ jobs:
 
 ## OSS vs. ProofGate Cloud
 
-| Capability | MIT CLI (`@proofgate/cli`) | [ProofGate Cloud](https://useproofgate.dev) |
+| Capability | MIT CLI (`@useproofgate/cli`) | [ProofGate Cloud](https://useproofgate.dev) |
 |---|---|---|
 | AST anti-cheat, mutation gate, slopsquatting check, PG dry-run, Chromium & API probes | Included (free forever) | Included |
 | MCP self-healing loop (`proofgate mcp`), pre-push hook, local HTML/Markdown Proof Packets | Included | Included |

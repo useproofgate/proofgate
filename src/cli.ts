@@ -245,9 +245,9 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       console.log(`  Pre-push hook:   ${res.hookPath} (${hookStatus})`);
     }
     console.log(`\nAutonomous Agent Loop:`);
-    console.log(`  1. Register MCP server (Claude Code):  claude mcp add proofgate -- npx @proofgate/cli mcp`);
-    console.log(`  2. Run pre-push check locally:         npx @proofgate/cli check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
-    console.log(`  3. Deeper checks (optional):           npx @proofgate/cli check --head WORKTREE --mutate --pg-url "$PROOFGATE_DRY_RUN_DB_URL"`);
+    console.log(`  1. Register MCP server (Claude Code):  claude mcp add proofgate -- npx @useproofgate/cli mcp`);
+    console.log(`  2. Run pre-push check locally:         npx @useproofgate/cli check --url http://127.0.0.1:${res.detection.defaultPort} --head WORKTREE`);
+    console.log(`  3. Deeper checks (optional):           npx @useproofgate/cli check --head WORKTREE --mutate --pg-url "$PROOFGATE_DRY_RUN_DB_URL"`);
     return null;
   }
 
