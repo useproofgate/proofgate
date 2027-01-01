@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import { fetchCloudInvariants } from "../cloud/uploader.js";
+import { loadTrustedBasePolicy } from "../graph/basePolicy.js";
 import { analyzeSemanticRepoDiff, getRepoUnifiedDiff, parseUnifiedDiffHunks } from "../graph/index.js";
 import { pinInvariant } from "../graph/pinnedInvariants.js";
 import { verifyAddedDependencies } from "../graph/supplyChain.js";
@@ -153,15 +155,17 @@ interface JsonRpcReq {
   params?: Record<string, unknown>;
 }
 
-function loadRepoConfig(repo: string): ProofGateConfig {
-  const cfgPath = path.join(repo, "proofgate.json");
-  if (!fs.existsSync(cfgPath)) return {};
+function getPackageVersion(): string {
   try {
-    return JSON.parse(fs.readFileSync(cfgPath, "utf8")) as ProofGateConfig;
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return parsed.version || "0.3.0";
   } catch {
-    return {};
+    return "0.3.0";
   }
 }
+
+const MCP_SERVER_VERSION = getPackageVersion();
 
 /**
  * Zero-dependency JSON-RPC 2.0 stdio MCP server (`proofgate mcp`)
@@ -192,7 +196,7 @@ export function startMcpStdioServer(): void {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "proofgate", version: "0.5.0" },
+          serverInfo: { name: "proofgate", version: MCP_SERVER_VERSION },
         },
       });
       return;
@@ -286,7 +290,7 @@ export function startMcpStdioServer(): void {
         const head = String(args.head || "WORKTREE");
 
         if (params.name === "proofgate_unverified_surface") {
-          const diff = analyzeSemanticRepoDiff(repo, base, head, loadRepoConfig(repo));
+          const diff = analyzeSemanticRepoDiff(repo, base, head);
           send({
             id,
             result: {
@@ -345,14 +349,16 @@ export function startMcpStdioServer(): void {
 
         if (params.name === "proofgate_check") {
           const startedAt = Date.now();
-          const config = loadRepoConfig(repo);
+          // Always anchor policy to baseRef (never pass untrusted HEAD proofgate.json as explicitConfig!)
+          const basePolicy = loadTrustedBasePolicy(repo, base, head);
+          const config: ProofGateConfig = { ...basePolicy.trustedConfig };
           if (args.loginEmail) {
             config.login = { ...(config.login ?? {}), url: config.login?.url || "/", email: String(args.loginEmail) };
           }
           const cloudTok = process.env.PROOFGATE_TOKEN || "";
           const cloudUrl = process.env.PROOFGATE_CLOUD_URL || "https://app.useproofgate.dev";
           const cloudInvariants = cloudTok ? await fetchCloudInvariants({ cloudUrl, token: cloudTok }) : [];
-          const diff = analyzeSemanticRepoDiff(repo, base, head, config, cloudInvariants);
+          const diff = analyzeSemanticRepoDiff(repo, base, head, undefined, cloudInvariants);
           const unifiedDiff = getRepoUnifiedDiff(repo, base, head);
           const sc = await verifyAddedDependencies(unifiedDiff);
           if (sc.findings.length > 0) diff.findings.push(...sc.findings);
@@ -381,6 +387,7 @@ export function startMcpStdioServer(): void {
               repoPath: repo,
               addedLinesByFile,
               testCommand: config.testCommand,
+              headRef: head,
             });
             mutations = mutOut.result;
             diff.findings.push(...mutOut.findings);
@@ -394,37 +401,41 @@ export function startMcpStdioServer(): void {
 
           if (args.url) {
             const url = String(args.url);
-            const outDir = path.join(os.tmpdir(), `proofgate-mcp-${Date.now()}`);
-            const seen = new Set<string>();
-            const impactByRoute = new Map(diff.routeImpacts.map((r) => [r.route, r]));
-            const targets: RouteImpact[] = [];
-            for (const r of config.routes ?? []) {
-              if (!seen.has(r)) {
-                seen.add(r);
-                const ex = impactByRoute.get(r);
-                targets.push({
-                  route: r,
-                  source: ex ? "ast-graph" : "config",
-                  impactChains: ex?.impactChains ?? [],
-                  changedFiles: ex?.changedFiles ?? [],
-                });
+            const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "proofgate-mcp-"));
+            try {
+              const seen = new Set<string>();
+              const impactByRoute = new Map(diff.routeImpacts.map((r) => [r.route, r]));
+              const targets: RouteImpact[] = [];
+              for (const r of config.routes ?? []) {
+                if (!seen.has(r)) {
+                  seen.add(r);
+                  const ex = impactByRoute.get(r);
+                  targets.push({
+                    route: r,
+                    source: ex ? "ast-graph" : "config",
+                    impactChains: ex?.impactChains ?? [],
+                    changedFiles: ex?.changedFiles ?? [],
+                  });
+                }
               }
-            }
-            for (const imp of diff.routeImpacts) {
-              if (!seen.has(imp.route)) {
-                seen.add(imp.route);
-                targets.push(imp);
+              for (const imp of diff.routeImpacts) {
+                if (!seen.has(imp.route)) {
+                  seen.add(imp.route);
+                  targets.push(imp);
+                }
               }
+              if (targets.length === 0) {
+                targets.push({ route: "/", source: "default", impactChains: [], changedFiles: [] });
+              }
+              const bOut = await verifyRoutesWithBrowserEngine(url, targets, outDir, config);
+              routes = bOut.routes;
+              moneyPaths = bOut.moneyPaths;
+              authProbes = await probeUnauthenticatedApiRoutes(url, diff.changedApiRoutes, config);
+              fuzzProbes = await probeMalformedInputs(url, diff.changedApiRoutes, bOut.ownerCookieHeader);
+              idorProbes = await probeCrossTenantIdor(url, bOut.ownerCookieHeader, bOut.secondUserCookieHeader, config);
+            } finally {
+              fs.rmSync(outDir, { recursive: true, force: true });
             }
-            if (targets.length === 0) {
-              targets.push({ route: "/", source: "default", impactChains: [], changedFiles: [] });
-            }
-            const bOut = await verifyRoutesWithBrowserEngine(url, targets, outDir, config);
-            routes = bOut.routes;
-            moneyPaths = bOut.moneyPaths;
-            authProbes = await probeUnauthenticatedApiRoutes(url, diff.changedApiRoutes, config);
-            fuzzProbes = await probeMalformedInputs(url, diff.changedApiRoutes, bOut.ownerCookieHeader);
-            idorProbes = await probeCrossTenantIdor(url, bOut.ownerCookieHeader, bOut.secondUserCookieHeader, config);
           }
 
           const partial = {

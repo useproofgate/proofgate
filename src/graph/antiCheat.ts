@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import type { InvariantFinding } from "../types.js";
+import { assertSafeGitRef } from "./gitSafe.js";
 import { redactSecrets } from "./redact.js";
 import { isTestFilePath } from "./tsGraph.js";
 
@@ -168,7 +169,8 @@ function readFileAtRef(repoPath: string, ref: string, relPath: string): string |
       const abs = path.join(repoPath, relPath);
       return fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : null;
     }
-    return execFileSync("git", ["-C", repoPath, "show", `${ref}:${relPath}`], {
+    assertSafeGitRef(ref);
+    return execFileSync("git", ["-C", repoPath, "show", `${ref}:${relPath}`, "--"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 10 * 1024 * 1024,

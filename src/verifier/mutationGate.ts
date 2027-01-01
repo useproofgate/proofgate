@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { assertSafeGitRef } from "../graph/gitSafe.js";
 import type { InvariantFinding, MutantOutcome, MutationGateResult } from "../types.js";
 import { isTestFilePath } from "../graph/tsGraph.js";
 
@@ -231,6 +232,48 @@ function defaultRunTestCommand(repoPath: string, cmd: string, timeoutMs = 25_000
   return res.status === 0 ? "pass" : "fail";
 }
 
+function findWorktreeMismatchesForHeadRef(
+  repoPath: string,
+  headRef: string,
+  targetFiles: string[]
+): string[] {
+  assertSafeGitRef(headRef);
+  const mismatched: string[] = [];
+  for (const fileRel of targetFiles) {
+    // 1. Check for staged or unstaged changes on this target file
+    try {
+      const statusOut = execFileSync("git", ["-C", repoPath, "status", "--porcelain", "--", fileRel], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (statusOut.length > 0) {
+        mismatched.push(fileRel);
+        continue;
+      }
+    } catch {
+      mismatched.push(fileRel);
+      continue;
+    }
+
+    // 2. Verify on-disk content matches `headRef:fileRel` byte-for-byte so diff line offsets align
+    try {
+      const headContent = execFileSync("git", ["-C", repoPath, "show", `${headRef}:${fileRel}`, "--"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      const abs = path.join(repoPath, fileRel);
+      const diskContent = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
+      if (diskContent !== headContent) {
+        mismatched.push(fileRel);
+      }
+    } catch {
+      mismatched.push(fileRel);
+    }
+  }
+  return mismatched;
+}
+
 /**
  * Differential Changed-Line Mutation Gate.
  * Mutates only newly changed production lines (recursing into nested expressions),
@@ -241,6 +284,7 @@ export function runChangedLineMutationGate(opts: {
   repoPath: string;
   addedLinesByFile: Map<string, Set<number>>;
   testCommand?: string;
+  headRef?: string;
   maxMutants?: number;
   runTestFn?: (repoPath: string, cmd: string) => boolean | "pass" | "fail" | "error";
 }): { result: MutationGateResult; findings: InvariantFinding[] } {
@@ -260,6 +304,42 @@ export function runChangedLineMutationGate(opts: {
       },
       findings: [],
     };
+  }
+
+  // Guard against in-place byte-offset corruption when headRef is not WORKTREE
+  if (opts.headRef && opts.headRef.toUpperCase() !== "WORKTREE") {
+    const candidateFiles = Array.from(opts.addedLinesByFile.entries())
+      .filter(([f, lines]) => !isTestFilePath(f) && lines.size > 0)
+      .map(([f]) => f);
+    if (candidateFiles.length > 0) {
+      const mismatched = findWorktreeMismatchesForHeadRef(opts.repoPath, opts.headRef, candidateFiles);
+      if (mismatched.length > 0) {
+        const reason = `Working tree has uncommitted changes or differs from headRef '${opts.headRef}' on ${mismatched.join(", ")}; skipping in-place mutation to avoid corrupting offsets. Use --head WORKTREE or commit/stash changes first.`;
+        return {
+          result: {
+            testCommand,
+            mutantsGenerated: 0,
+            mutantsKilled: 0,
+            mutantsSurvived: 0,
+            mutantsErrored: 0,
+            killRatePct: 0,
+            passed: true,
+            skippedReason: reason,
+            outcomes: [],
+          },
+          findings: [
+            {
+              id: "mutation:dirty-worktree-skipped",
+              severity: "warning",
+              category: "mutation",
+              file: mismatched[0],
+              title: "Mutation Gate skipped: working tree differs from headRef",
+              detail: reason,
+            },
+          ],
+        };
+      }
+    }
   }
 
   const maxMutants = opts.maxMutants ?? 12;
@@ -339,6 +419,19 @@ export function runChangedLineMutationGate(opts: {
   for (const mut of allMutants) {
     const abs = path.join(opts.repoPath, mut.file);
     const original = fs.readFileSync(abs, "utf8");
+    if (original.slice(mut.start, mut.end) !== mut.before) {
+      errored++;
+      findings.push({
+        id: `mutation:offset-mismatch:${mut.file}:${mut.line}:${mut.id}`,
+        severity: "warning",
+        category: "mutation",
+        file: mut.file,
+        line: mut.line,
+        title: `Mutation Gate skipped mutant due to file offset mismatch at ${mut.file}:${mut.line}`,
+        detail: `Expected "${mut.before}" at byte range ${mut.start}..${mut.end}; refused to write mutation to disk.`,
+      });
+      continue;
+    }
     const mutated = original.slice(0, mut.start) + mut.after + original.slice(mut.end);
     const started = Date.now();
     let status: MutantOutcome["status"];

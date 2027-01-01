@@ -53,6 +53,10 @@ inputs:
     description: "Output directory for Proof Packet HTML, Markdown, JSON, screenshots, and failure traces"
     required: false
     default: "proofgate-report"
+  upload-traces:
+    description: "Opt in to include Playwright failure traces (traces/*.zip) in the uploaded artifact. Disabled by default because traces can contain session cookies and auth headers."
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
@@ -86,7 +90,7 @@ runs:
         PG_LOGIN_EMAIL: ${{ inputs.login-email }}
         PG_SECOND_LOGIN_EMAIL: ${{ inputs.second-login-email }}
         PG_MUTATE: ${{ inputs.mutate }}
-        PG_DRY_RUN_URL: ${{ inputs.pg-url }}
+        PROOFGATE_DRY_RUN_DB_URL: ${{ inputs.pg-url }}
         PG_OUT_DIR: ${{ inputs.out-dir }}
       run: |
         ARGS=(check --repo "$GITHUB_WORKSPACE" --base "$PG_BASE_REF" --head "$PG_HEAD_REF" --url "$PG_URL" --out "$GITHUB_WORKSPACE/$PG_OUT_DIR")
@@ -95,7 +99,6 @@ runs:
         if [ -n "$PG_LOGIN_EMAIL" ]; then ARGS+=(--login-email "$PG_LOGIN_EMAIL"); fi
         if [ -n "$PG_SECOND_LOGIN_EMAIL" ]; then ARGS+=(--second-login-email "$PG_SECOND_LOGIN_EMAIL"); fi
         if [ "$PG_MUTATE" = "true" ]; then ARGS+=(--mutate); fi
-        if [ -n "$PG_DRY_RUN_URL" ]; then ARGS+=(--pg-url "$PG_DRY_RUN_URL"); fi
         if [ -n "$PROOFGATE_TOKEN" ]; then ARGS+=(--upload); fi
         if [ -n "$GITHUB_TOKEN" ] && [ -n "${{ github.event.pull_request.number }}" ]; then
           ARGS+=(--post-pr-comment --artifact-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
@@ -104,8 +107,19 @@ runs:
         node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}" || EXIT_CODE=$?
         echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-    - name: Upload Visual Proof Packet & Failure Traces
-      if: always()
+    - name: Upload Visual Proof Packet (excluding traces/*.zip by default)
+      if: always() && inputs.upload-traces != 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: proofgate-packet
+        path: |
+          ${{ inputs.out-dir }}
+          !${{ inputs.out-dir }}/traces/*.zip
+          !${{ inputs.out-dir }}/traces/**/*.zip
+        retention-days: 14
+
+    - name: Upload Visual Proof Packet & Failure Traces (opt-in)
+      if: always() && inputs.upload-traces == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: proofgate-packet

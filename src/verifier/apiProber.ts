@@ -167,6 +167,7 @@ export async function probeMalformedInputs(
           method: r.method,
           headers,
           body: payload.body,
+          redirect: "manual",
           signal: controller.signal,
         });
         clearTimeout(timer);
@@ -250,6 +251,8 @@ export async function probeCrossTenantIdor(
       const ctrlRes = await fetch(`${base}${cp.startsWith("/") ? cp : "/" + cp}`, {
         method: "GET",
         headers: { Cookie: secondUserCookieHeader },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
       });
       lastControlStatus = ctrlRes.status;
       if (ctrlRes.status >= 200 && ctrlRes.status < 300) {
@@ -290,10 +293,14 @@ export async function probeCrossTenantIdor(
       const ownerRes = await fetch(url, {
         method,
         headers: { Cookie: ownerCookieHeader },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
       });
       const secondRes = await fetch(url, {
         method,
         headers: { Cookie: secondUserCookieHeader },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
       });
 
       const ownerOk = ownerRes.status >= 200 && ownerRes.status < 300;

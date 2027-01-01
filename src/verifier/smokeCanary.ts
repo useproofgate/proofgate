@@ -109,7 +109,8 @@ export async function runSmokeCanary(opts: SmokeCanaryOpts): Promise<SmokeCanary
         let status = 0;
         let horizontalOverflowPx = 0;
         try {
-          const resp = await page.goto(fullUrl, { waitUntil: "networkidle", timeout: 15_000 });
+          const resp = await page.goto(fullUrl, { waitUntil: "domcontentloaded", timeout: 15_000 });
+          await page.waitForLoadState("networkidle", { timeout: 4500 }).catch(() => {});
           status = resp?.status() ?? 0;
           await page.waitForTimeout(250);
           horizontalOverflowPx = await page.evaluate(() =>
@@ -174,13 +175,36 @@ export async function runSmokeCanary(opts: SmokeCanaryOpts): Promise<SmokeCanary
   return result;
 }
 
+const ALLOWED_SLACK_HOSTS = new Set(["hooks.slack.com", "hooks.slack-gov.com"]);
+
+export function isAllowedSlackWebhookUrl(webhookUrl: string): boolean {
+  try {
+    const parsed = new URL(webhookUrl);
+    return (
+      parsed.protocol === "https:" &&
+      ALLOWED_SLACK_HOSTS.has(parsed.hostname) &&
+      parsed.port === "" &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function sendSlackCanaryAlert(webhookUrl: string, result: SmokeCanaryResult): Promise<void> {
+  if (!isAllowedSlackWebhookUrl(webhookUrl)) {
+    throw new Error(
+      `Refusing to send Slack alert to untrusted webhook URL (must be https://hooks.slack.com/ or https://hooks.slack-gov.com/)`
+    );
+  }
   await fetch(webhookUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       text: `🚨 ProofGate Production Canary FAILED for ${result.targetUrl}\n${result.summary}`,
     }),
+    redirect: "manual",
     signal: AbortSignal.timeout(5000),
   });
 }

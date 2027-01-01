@@ -13,6 +13,34 @@ function stepTargetLabel(step: MoneyPathStep): string {
   return step.url || step.selector || step.label || step.text || step.action;
 }
 
+/**
+ * Resolves a money-path step URL against baseUrl and enforces strict same-origin isolation
+ * so untrusted money-path specs cannot perform SSRF (e.g. http://169.254.169.254/... or //evil.host).
+ */
+export function resolveSameOriginUrl(baseUrl: string, stepUrl?: string): string {
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid baseUrl for money path: "${baseUrl}"`);
+  }
+  if (base.protocol !== "http:" && base.protocol !== "https:") {
+    throw new Error(`Unsupported baseUrl protocol "${base.protocol}" (only http/https allowed)`);
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(stepUrl || "/", base);
+  } catch {
+    throw new Error(`Invalid money path step URL: "${stepUrl}"`);
+  }
+  if ((resolved.protocol !== "http:" && resolved.protocol !== "https:") || resolved.origin !== base.origin) {
+    throw new Error(
+      `Cross-origin money path URL rejected (SSRF protection): "${stepUrl}" resolves to ${resolved.origin}, expected ${base.origin}`
+    );
+  }
+  return resolved.toString();
+}
+
 function getJsonPathValue(obj: unknown, keyPath: string): unknown {
   let cur: unknown = obj;
   for (const part of keyPath.split(".")) {
@@ -49,10 +77,9 @@ async function runSingleStep(page: Page, baseUrl: string, step: MoneyPathStep): 
   const timeout = 10_000;
   switch (step.action) {
     case "goto": {
-      const target = step.url?.startsWith("http")
-        ? step.url
-        : `${baseUrl.replace(/\/+$/, "")}${step.url || "/"}`;
-      await page.goto(target, { waitUntil: "networkidle", timeout });
+      const target = resolveSameOriginUrl(baseUrl, step.url || "/");
+      await page.goto(target, { waitUntil: "domcontentloaded", timeout });
+      await page.waitForLoadState("networkidle", { timeout: 4500 }).catch(() => {});
       return;
     }
     case "fill": {
@@ -93,14 +120,13 @@ async function runSingleStep(page: Page, baseUrl: string, step: MoneyPathStep): 
       return;
     }
     case "reload": {
-      await page.reload({ waitUntil: "networkidle", timeout });
+      await page.reload({ waitUntil: "domcontentloaded", timeout });
+      await page.waitForLoadState("networkidle", { timeout: 4500 }).catch(() => {});
       return;
     }
     case "apiRequest": {
       if (!step.url) throw new Error("apiRequest step requires url");
-      const target = step.url.startsWith("http")
-        ? step.url
-        : `${baseUrl.replace(/\/+$/, "")}${step.url}`;
+      const target = resolveSameOriginUrl(baseUrl, step.url);
       const method = (step.method || "GET").toUpperCase();
       const res = await page.request.fetch(target, {
         method,

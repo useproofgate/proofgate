@@ -448,6 +448,7 @@ export async function runProofGate(argv: string[]): Promise<ProofPacket | null> 
       repoPath: opts.repo,
       addedLinesByFile,
       testCommand: opts.testCommand || config.testCommand,
+      headRef: opts.head,
     });
     mutations = mutOut.result;
     if (mutOut.findings.length > 0) {

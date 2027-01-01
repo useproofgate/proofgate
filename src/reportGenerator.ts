@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { redactSecrets } from "./graph/redact.js";
 import type { ProofPacket, Verdict, VerificationLedger } from "./types.js";
 
 function escHtml(s: string): string {
@@ -276,11 +277,11 @@ export function renderMarkdownReport(packet: ProofPacket): string {
   const lines: string[] = [
     `# ${icon} ProofGate Verdict: **${packet.verdict}**`,
     "",
-    `> ${packet.summary}`,
+    `> ${redactSecrets(packet.summary)}`,
     "",
     `- **Branch / Commit:** \`${packet.diff.branchName}\` (\`${packet.diff.headCommit}\` vs \`${packet.diff.baseRef}\`)`,
     `- **Diff Blast Radius:** ${packet.diff.files.length} files (\`+${packet.diff.totalAdded}\` / \`-${packet.diff.totalRemoved}\`)`,
-    `- **Target URL:** \`${packet.baseUrl}\`${packet.compareBaseUrl ? ` vs Base \`${packet.compareBaseUrl}\`` : ""} · **Duration:** ${(packet.durationMs / 1000).toFixed(1)}s`,
+    `- **Target URL:** \`${redactSecrets(packet.baseUrl)}\`${packet.compareBaseUrl ? ` vs Base \`${redactSecrets(packet.compareBaseUrl)}\`` : ""} · **Duration:** ${(packet.durationMs / 1000).toFixed(1)}s`,
     "",
   ];
 
@@ -335,9 +336,12 @@ export function renderMarkdownReport(packet: ProofPacket): string {
         for (const s of vp.networkStorms) {
           browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) NETWORK STORM: \`${s.method} ${s.pathname}\` fired ${s.count}× in ${s.windowMs}ms`);
         }
-        for (const e of vp.consoleErrors) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) console.error: \`${e}\``);
-        for (const e of vp.pageErrors) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) pageerror: \`${e}\``);
-        for (const n of vp.networkIssues) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) HTTP ${n.status} ${n.method} \`${n.url}\``);
+        for (const e of vp.consoleErrors) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) console.error: \`${redactSecrets(e)}\``);
+        for (const e of vp.pageErrors) browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) pageerror: \`${redactSecrets(e)}\``);
+        for (const n of vp.networkIssues) {
+          const preview = n.bodyPreview ? ` — \`${redactSecrets(n.bodyPreview)}\`` : "";
+          browserNotes.push(`- 🚫 \`${r.route}\` (${vp.viewport}) HTTP ${n.status} ${n.method} \`${redactSecrets(n.url)}\`${preview}`);
+        }
       }
       if (r.tracePath) {
         browserNotes.push(`- 🔍 Replayable Playwright trace saved: \`${r.tracePath}\``);
@@ -355,7 +359,7 @@ export function renderMarkdownReport(packet: ProofPacket): string {
     if (packet.authProbes.length > 0) {
       lines.push("### Unauthenticated Boundary Probes", "", "| Endpoint | Status | Result |", "|---|---|---|");
       for (const p of packet.authProbes) {
-        lines.push(`| \`${p.method} ${p.path}\` | \`${p.status}\` | ${p.passed ? "✅" : "🚫"} ${p.note} |`);
+        lines.push(`| \`${p.method} ${p.path}\` | \`${p.status}\` | ${p.passed ? "✅" : "🚫"} ${redactSecrets(p.note)} |`);
       }
       lines.push("");
     }
@@ -371,7 +375,7 @@ export function renderMarkdownReport(packet: ProofPacket): string {
       } else {
         lines.push("### Malformed-Input / 500-Panic Fuzz Probes", "", "| Endpoint | Payload | Status | Result |", "|---|---|---|---|");
         for (const f of packet.fuzzProbes) {
-          lines.push(`| \`${f.method} ${f.path}\` | \`${f.payloadLabel}\` | \`${f.status}\` | ${f.passed ? "✅" : "🚫"} ${f.note} |`);
+          lines.push(`| \`${f.method} ${f.path}\` | \`${f.payloadLabel}\` | \`${f.status}\` | ${f.passed ? "✅" : "🚫"} ${redactSecrets(f.note)} |`);
         }
         lines.push("");
       }
@@ -379,15 +383,15 @@ export function renderMarkdownReport(packet: ProofPacket): string {
     if (packet.idorProbes.length > 0) {
       lines.push("### Cross-Tenant IDOR Probes", "", "| Resource | Owner HTTP | User B HTTP | Result |", "|---|---|---|---|");
       for (const p of packet.idorProbes) {
-        lines.push(`| \`${p.method} ${p.path}\` | \`${p.ownerStatus}\` | \`${p.secondUserStatus}\` | ${p.passed ? "✅" : "🚫"} ${p.note} |`);
+        lines.push(`| \`${p.method} ${p.path}\` | \`${p.ownerStatus}\` | \`${p.secondUserStatus}\` | ${p.passed ? "✅" : "🚫"} ${redactSecrets(p.note)} |`);
       }
       lines.push("");
     }
 
     const repros = [
-      ...packet.authProbes.filter((p) => !p.passed && p.curlRepro).map((p) => p.curlRepro!),
-      ...packet.fuzzProbes.filter((p) => !p.passed && p.curlRepro).map((p) => p.curlRepro!),
-      ...packet.idorProbes.filter((p) => !p.passed && p.curlRepro).map((p) => p.curlRepro!),
+      ...packet.authProbes.filter((p) => !p.passed && p.curlRepro).map((p) => redactSecrets(p.curlRepro!)),
+      ...packet.fuzzProbes.filter((f) => !f.passed && f.curlRepro).map((f) => redactSecrets(f.curlRepro!)),
+      ...packet.idorProbes.filter((p) => !p.passed && p.curlRepro).map((p) => redactSecrets(p.curlRepro!)),
     ];
     if (repros.length > 0) {
       lines.push("**One-Shot Repro Commands:**", "", "```bash", ...repros, "```", "");
@@ -402,7 +406,18 @@ export function renderMarkdownReport(packet: ProofPacket): string {
     for (const f of packet.diff.findings) {
       const badge = f.severity === "blocker" ? "🚫 BLOCKER" : "⚠️ WARN";
       const loc = f.line ? `\`${f.file}:${f.line}\`` : `\`${f.file}\``;
-      lines.push(`| ${badge} | ${f.category} | ${loc} | **${f.title}** — ${f.detail} |`);
+      lines.push(`| ${badge} | ${f.category} | ${loc} | **${redactSecrets(f.title)}** — ${redactSecrets(f.detail)} |`);
+    }
+    lines.push("");
+  }
+
+  if (packet.migrationDryRuns && packet.migrationDryRuns.length > 0) {
+    lines.push("### Postgres Migration Dry-Runs", "", "| Migration | Rows Seeded | Backward-Compat | Result |", "|---|---|---|---|");
+    for (const m of packet.migrationDryRuns) {
+      const errNote = m.error ? ` — ${redactSecrets(m.error)}` : "";
+      lines.push(
+        `| \`${m.file}\` | ${m.rowsSeeded} | ${m.backwardCompatStatus ?? (m.backwardCompatPassed ? "passed" : "failed")} | ${m.passed ? "✅ PASS" : "🚫 FAIL"}${errNote} |`
+      );
     }
     lines.push("");
   }
@@ -454,9 +469,12 @@ export function renderHtmlReport(packet: ProofPacket): string {
         if (vp.nestedInteractive > 0) issues.push(`${vp.viewport}: ${vp.nestedInteractive} nested interactive element(s)`);
         if (vp.unlabeledIconButtons > 0) issues.push(`${vp.viewport}: ${vp.unlabeledIconButtons} unlabeled icon button(s)`);
         for (const s of vp.networkStorms) issues.push(`${vp.viewport} NETWORK STORM: ${s.method} ${s.pathname} fired ${s.count}× in ${s.windowMs}ms`);
-        for (const e of vp.consoleErrors) issues.push(`${vp.viewport} console.error: ${e}`);
-        for (const e of vp.pageErrors) issues.push(`${vp.viewport} pageerror: ${e}`);
-        for (const n of vp.networkIssues) issues.push(`${vp.viewport} HTTP ${n.status} ${n.method} ${n.url}`);
+        for (const e of vp.consoleErrors) issues.push(`${vp.viewport} console.error: ${redactSecrets(e)}`);
+        for (const e of vp.pageErrors) issues.push(`${vp.viewport} pageerror: ${redactSecrets(e)}`);
+        for (const n of vp.networkIssues) {
+          const preview = n.bodyPreview ? ` (${redactSecrets(n.bodyPreview)})` : "";
+          issues.push(`${vp.viewport} HTTP ${n.status} ${n.method} ${redactSecrets(n.url)}${preview}`);
+        }
       }
       for (const m of r.desktop.modalsTested) {
         for (const mi of m.issues) issues.push(`modal "${m.triggerLabel}": ${mi}`);
@@ -494,7 +512,7 @@ export function renderHtmlReport(packet: ProofPacket): string {
           </figure>`
         : `
           <figure>
-            <figcaption>Desktop (1440×900) · <code>${escHtml(r.desktop.finalUrl)}</code></figcaption>
+            <figcaption>Desktop (1440×900) · <code>${escHtml(redactSecrets(r.desktop.finalUrl))}</code></figcaption>
             <img src="${r.desktop.screenshotDataUrl}" alt="Desktop screenshot of ${escHtml(r.route)}" />
           </figure>`;
 
@@ -544,15 +562,15 @@ export function renderHtmlReport(packet: ProofPacket): string {
   const apiRows = [
     ...packet.authProbes.map(
       (p) =>
-        `<tr><td><span class="pill">AUTH</span></td><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.status}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(p.note)}${p.curlRepro ? `<pre class="mono">${escHtml(p.curlRepro)}</pre>` : ""}</td></tr>`
+        `<tr><td><span class="pill">AUTH</span></td><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.status}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(redactSecrets(p.note))}${p.curlRepro ? `<pre class="mono">${escHtml(redactSecrets(p.curlRepro))}</pre>` : ""}</td></tr>`
     ),
     ...packet.fuzzProbes.map(
       (f) =>
-        `<tr><td><span class="pill">FUZZ · ${escHtml(f.payloadLabel)}</span></td><td class="mono">${escHtml(f.method)} ${escHtml(f.path)}</td><td class="mono">${f.status}</td><td><span class="badge ${f.passed ? "ok" : "err"}">${f.passed ? "PASS" : "FAIL"}</span> ${escHtml(f.note)}${f.curlRepro ? `<pre class="mono">${escHtml(f.curlRepro)}</pre>` : ""}</td></tr>`
+        `<tr><td><span class="pill">FUZZ · ${escHtml(f.payloadLabel)}</span></td><td class="mono">${escHtml(f.method)} ${escHtml(f.path)}</td><td class="mono">${f.status}</td><td><span class="badge ${f.passed ? "ok" : "err"}">${f.passed ? "PASS" : "FAIL"}</span> ${escHtml(redactSecrets(f.note))}${f.curlRepro ? `<pre class="mono">${escHtml(redactSecrets(f.curlRepro))}</pre>` : ""}</td></tr>`
     ),
     ...packet.idorProbes.map(
       (p) =>
-        `<tr><td><span class="pill">IDOR</span></td><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.ownerStatus} / ${p.secondUserStatus}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(p.note)}${p.curlRepro ? `<pre class="mono">${escHtml(p.curlRepro)}</pre>` : ""}</td></tr>`
+        `<tr><td><span class="pill">IDOR</span></td><td class="mono">${escHtml(p.method)} ${escHtml(p.path)}</td><td class="mono">${p.ownerStatus} / ${p.secondUserStatus}</td><td><span class="badge ${p.passed ? "ok" : "err"}">${p.passed ? "PASS" : "FAIL"}</span> ${escHtml(redactSecrets(p.note))}${p.curlRepro ? `<pre class="mono">${escHtml(redactSecrets(p.curlRepro))}</pre>` : ""}</td></tr>`
     ),
   ];
 
@@ -569,11 +587,11 @@ export function renderHtmlReport(packet: ProofPacket): string {
             (f) => `
           <div class="finding ${f.severity}">
             <div class="finding-top">
-              <strong>${escHtml(f.title)}</strong>
+              <strong>${escHtml(redactSecrets(f.title))}</strong>
               <span class="mono">${escHtml(f.file)}${f.line ? `:${f.line}` : ""}</span>
             </div>
-            <div class="finding-detail">${escHtml(f.detail)}</div>
-            ${f.snippet ? `<pre class="mono">${escHtml(f.snippet)}</pre>` : ""}
+            <div class="finding-detail">${escHtml(redactSecrets(f.detail))}</div>
+            ${f.snippet ? `<pre class="mono">${escHtml(redactSecrets(f.snippet))}</pre>` : ""}
           </div>`
           )
           .join("");
@@ -645,7 +663,7 @@ export function renderHtmlReport(packet: ProofPacket): string {
     <header class="hero">
       <div>
         <div style="font-size:20px;font-weight:700;letter-spacing:-0.02em">ProofGate PR Proof Packet</div>
-        <div style="font-size:13.5px;margin-top:4px">${escHtml(packet.summary)}</div>
+        <div style="font-size:13.5px;margin-top:4px">${escHtml(redactSecrets(packet.summary))}</div>
         <div class="meta">
           Branch <strong class="mono">${escHtml(packet.diff.branchName)}</strong> (<span class="mono">${escHtml(packet.diff.headCommit)}</span> vs <span class="mono">${escHtml(packet.diff.baseRef)}</span>)
           · ${packet.diff.files.length} files (+${packet.diff.totalAdded} / -${packet.diff.totalRemoved})
@@ -736,10 +754,59 @@ export function writeProofPacket(outDir: string, packet: ProofPacket): {
     JSON.stringify(
       {
         ...packet,
+        baseUrl: redactSecrets(packet.baseUrl),
+        compareBaseUrl: packet.compareBaseUrl ? redactSecrets(packet.compareBaseUrl) : undefined,
+        summary: redactSecrets(packet.summary),
+        diff: {
+          ...packet.diff,
+          findings: packet.diff.findings.map((f) => ({
+            ...f,
+            title: redactSecrets(f.title),
+            detail: redactSecrets(f.detail),
+            snippet: f.snippet ? redactSecrets(f.snippet) : undefined,
+          })),
+        },
+        authProbes: packet.authProbes.map((p) => ({
+          ...p,
+          url: redactSecrets(p.url),
+          note: redactSecrets(p.note),
+          curlRepro: p.curlRepro ? redactSecrets(p.curlRepro) : undefined,
+        })),
+        fuzzProbes: packet.fuzzProbes.map((f) => ({
+          ...f,
+          url: redactSecrets(f.url),
+          note: redactSecrets(f.note),
+          curlRepro: f.curlRepro ? redactSecrets(f.curlRepro) : undefined,
+        })),
+        idorProbes: packet.idorProbes.map((p) => ({
+          ...p,
+          url: redactSecrets(p.url),
+          note: redactSecrets(p.note),
+          curlRepro: p.curlRepro ? redactSecrets(p.curlRepro) : undefined,
+        })),
+        moneyPaths: packet.moneyPaths?.map((m) => ({
+          ...m,
+          failedStep: m.failedStep
+            ? { ...m.failedStep, error: m.failedStep.error ? redactSecrets(m.failedStep.error) : undefined }
+            : undefined,
+          steps: m.steps.map((s) => ({ ...s, error: s.error ? redactSecrets(s.error) : undefined })),
+        })),
+        migrationDryRuns: packet.migrationDryRuns?.map((m) => ({
+          ...m,
+          error: m.error ? redactSecrets(m.error) : undefined,
+        })),
         routes: packet.routes.map((r) => ({
           ...r,
           desktop: {
             ...r.desktop,
+            finalUrl: redactSecrets(r.desktop.finalUrl),
+            consoleErrors: r.desktop.consoleErrors.map((e) => redactSecrets(e)),
+            pageErrors: r.desktop.pageErrors.map((e) => redactSecrets(e)),
+            networkIssues: r.desktop.networkIssues.map((n) => ({
+              ...n,
+              url: redactSecrets(n.url),
+              bodyPreview: n.bodyPreview ? redactSecrets(n.bodyPreview) : undefined,
+            })),
             screenshotDataUrl: undefined,
             visualDiff: r.desktop.visualDiff
               ? {
@@ -755,6 +822,14 @@ export function writeProofPacket(outDir: string, packet: ProofPacket): {
           },
           mobile: {
             ...r.mobile,
+            finalUrl: redactSecrets(r.mobile.finalUrl),
+            consoleErrors: r.mobile.consoleErrors.map((e) => redactSecrets(e)),
+            pageErrors: r.mobile.pageErrors.map((e) => redactSecrets(e)),
+            networkIssues: r.mobile.networkIssues.map((n) => ({
+              ...n,
+              url: redactSecrets(n.url),
+              bodyPreview: n.bodyPreview ? redactSecrets(n.bodyPreview) : undefined,
+            })),
             screenshotDataUrl: undefined,
             visualDiff: r.mobile.visualDiff
               ? {

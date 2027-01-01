@@ -12,7 +12,10 @@ import type {
 } from "../types.js";
 import { analyzeAntiCheat } from "./antiCheat.js";
 import { loadTrustedBasePolicy } from "./basePolicy.js";
+import { assertSafeGitRef } from "./gitSafe.js";
 import { parseGoRouterSource } from "./goRouter.js";
+
+export { assertSafeGitRef } from "./gitSafe.js";
 import { evaluatePinnedInvariants } from "./pinnedInvariants.js";
 import { redactSecrets, SECRET_RE } from "./redact.js";
 import { analyzeSqlMigrationSafety, isMigrationFile } from "./sqlMigration.js";
@@ -233,7 +236,9 @@ function buildSyntheticDiffForUntracked(repoPath: string, untracked: string[]): 
 }
 
 export function getRepoUnifiedDiff(repoPath: string, baseRef: string, headRef: string): string {
+  assertSafeGitRef(baseRef);
   const isWorktree = headRef.toUpperCase() === "WORKTREE";
+  if (!isWorktree) assertSafeGitRef(headRef);
   const diffRangeArgs = isWorktree ? [baseRef] : [`${baseRef}..${headRef}`];
   const trackedDiff = git(repoPath, [
     "diff",
@@ -242,6 +247,7 @@ export function getRepoUnifiedDiff(repoPath: string, baseRef: string, headRef: s
     "--dst-prefix=b/",
     "-U3",
     ...diffRangeArgs,
+    "--",
   ]);
   if (!isWorktree) return trackedDiff;
   const untracked = listUntrackedFiles(repoPath);
@@ -264,12 +270,14 @@ export function analyzeSemanticRepoDiff(
   config: ProofGateConfig = {},
   extraInvariants: PinnedInvariant[] = []
 ): DiffAnalysis {
+  assertSafeGitRef(baseRef);
   const branchName = git(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]) || "HEAD";
   const isWorktree = headRef.toUpperCase() === "WORKTREE";
-  const headCommit = isWorktree ? "worktree" : git(repoPath, ["rev-parse", "--short", headRef]);
+  if (!isWorktree) assertSafeGitRef(headRef);
+  const headCommit = isWorktree ? "worktree" : git(repoPath, ["rev-parse", "--short", headRef, "--"]);
   const diffRangeArgs = isWorktree ? [baseRef] : [`${baseRef}..${headRef}`];
 
-  const statusLines = git(repoPath, ["diff", "--no-ext-diff", "--name-status", ...diffRangeArgs])
+  const statusLines = git(repoPath, ["diff", "--no-ext-diff", "--name-status", ...diffRangeArgs, "--"])
     .split("\n")
     .filter(Boolean);
   const statusMap = new Map<string, "A" | "M" | "D" | "R">();
@@ -280,7 +288,7 @@ export function analyzeSemanticRepoDiff(
     if (file) statusMap.set(file, code);
   }
 
-  const numstatLines = git(repoPath, ["diff", "--no-ext-diff", "--numstat", ...diffRangeArgs])
+  const numstatLines = git(repoPath, ["diff", "--no-ext-diff", "--numstat", ...diffRangeArgs, "--"])
     .split("\n")
     .filter(Boolean);
   const files: DiffFileStat[] = [];
@@ -371,7 +379,7 @@ export function analyzeSemanticRepoDiff(
     try {
       sourceText = isWorktree
         ? fs.readFileSync(path.join(repoPath, fileRel), "utf8")
-        : git(repoPath, ["show", `${headRef}:${fileRel}`]);
+        : git(repoPath, ["show", `${headRef}:${fileRel}`, "--"]);
     } catch {
       continue;
     }
@@ -464,7 +472,7 @@ export function analyzeSemanticRepoDiff(
     try {
       sourceText = isWorktree
         ? fs.readFileSync(path.join(repoPath, fileRel), "utf8")
-        : git(repoPath, ["show", `${headRef}:${fileRel}`]);
+        : git(repoPath, ["show", `${headRef}:${fileRel}`, "--"]);
     } catch {
       continue;
     }

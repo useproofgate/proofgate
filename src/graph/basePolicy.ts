@@ -2,13 +2,22 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { InvariantFinding, PinnedInvariant, ProofGateConfig } from "../types.js";
+import { assertSafeGitRef } from "./gitSafe.js";
 
 const CONFIG_REL = "proofgate.json";
 const INVARIANTS_REL = ".proofgate/invariants.json";
 
+function stripUntrustedHeadExecFields(cfg: ProofGateConfig): ProofGateConfig {
+  const safe: ProofGateConfig = { ...cfg };
+  delete safe.testCommand;
+  delete safe.mutationCheck;
+  return safe;
+}
+
 function readGitFile(repoPath: string, ref: string, relPath: string): { exists: boolean; content: string } {
+  assertSafeGitRef(ref);
   try {
-    const out = execFileSync("git", ["-C", repoPath, "show", `${ref}:${relPath}`], {
+    const out = execFileSync("git", ["-C", repoPath, "show", `${ref}:${relPath}`, "--"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 5 * 1024 * 1024,
@@ -78,6 +87,10 @@ export function loadTrustedBasePolicy(
   headRef: string,
   explicitConfig?: ProofGateConfig
 ): TrustedPolicyResult {
+  assertSafeGitRef(baseRef);
+  if (headRef.toUpperCase() !== "WORKTREE") {
+    assertSafeGitRef(headRef);
+  }
   const tamperFindings: InvariantFinding[] = [];
   let anchoredToBase = false;
 
@@ -123,10 +136,12 @@ export function loadTrustedBasePolicy(
 
   if (baseCfg && headCfg) {
     // Check for weakened policy fields in HEAD relative to baseRef
-    const baseMoneyNames = new Set((baseCfg.moneyPaths ?? []).map((m) => m.name));
-    const headMoneyNames = new Set((headCfg.moneyPaths ?? []).map((m) => m.name));
-    for (const name of baseMoneyNames) {
-      if (!headMoneyNames.has(name)) {
+    const baseMoneyByName = new Map((baseCfg.moneyPaths ?? []).map((m) => [m.name, m]));
+    const headMoneyByName = new Map((headCfg.moneyPaths ?? []).map((m) => [m.name, m]));
+    const baseMoneyNames = new Set(baseMoneyByName.keys());
+    for (const [name, basePath] of baseMoneyByName.entries()) {
+      const headPath = headMoneyByName.get(name);
+      if (!headPath) {
         tamperFindings.push({
           id: `policy-tamper:money-path-removed:${name}`,
           severity: "blocker",
@@ -135,6 +150,21 @@ export function loadTrustedBasePolicy(
           title: `Tamper-Proof Policy: Living Money Path "${name}" removed in diff`,
           detail: `Base ref '${baseRef}' requires money path "${name}", which was removed in HEAD.`,
         });
+      } else {
+        const baseSteps = basePath.steps ?? [];
+        const headSteps = headPath.steps ?? [];
+        const headStepSigs = new Set(headSteps.map((s) => JSON.stringify(s)));
+        const missingBaseStep = baseSteps.some((s) => !headStepSigs.has(JSON.stringify(s)));
+        if (headSteps.length < baseSteps.length || missingBaseStep) {
+          tamperFindings.push({
+            id: `policy-tamper:money-path-weakened:${name}`,
+            severity: "blocker",
+            category: "anticheat",
+            file: CONFIG_REL,
+            title: `Tamper-Proof Policy: Living Money Path "${name}" steps removed or modified in diff`,
+            detail: `Base ref '${baseRef}' defines ${baseSteps.length} step(s) for money path "${name}", but HEAD removed or altered base steps.`,
+          });
+        }
       }
     }
 
@@ -190,9 +220,11 @@ export function loadTrustedBasePolicy(
       });
     }
 
-    // Use baseRef as the floor and allow additive routes/moneyPaths from HEAD + explicit overrides
+    // Use baseRef as the floor and allow additive routes/moneyPaths from HEAD + explicit overrides.
+    // NEVER inherit untrusted HEAD testCommand or mutationCheck when baseCfg omits them (prevents PR-branch RCE).
+    const safeHeadCfg = stripUntrustedHeadExecFields(headCfg);
     trustedConfig = {
-      ...headCfg,
+      ...safeHeadCfg,
       ...baseCfg,
       routes: Array.from(new Set([...(baseCfg.routes ?? []), ...(headCfg.routes ?? []), ...(explicitConfig?.routes ?? [])])),
       moneyPaths: [
@@ -216,7 +248,7 @@ export function loadTrustedBasePolicy(
   } else if (baseCfg) {
     trustedConfig = { ...baseCfg, ...(explicitConfig ?? {}) };
   } else if (headCfg) {
-    trustedConfig = { ...headCfg, ...(explicitConfig ?? {}) };
+    trustedConfig = { ...stripUntrustedHeadExecFields(headCfg), ...(explicitConfig ?? {}) };
   }
 
   // 2. .proofgate/invariants.json integrity & base-SHA anchoring
@@ -271,24 +303,47 @@ export function loadTrustedBasePolicy(
         title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" removed in diff`,
         detail: `Permanent invariant '${baseInv.id}' exists on '${baseRef}' and cannot be removed silently in an agent diff.`,
       });
-    } else if (baseInv.severity === "blocker" && headMatch.severity !== "blocker") {
-      tamperFindings.push({
-        id: `policy-tamper:invariant-downgraded:${baseInv.id}`,
-        severity: "blocker",
-        category: "anticheat",
-        file: INVARIANTS_REL,
-        title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" downgraded from blocker`,
-        detail: `Permanent invariant '${baseInv.id}' is a blocker on '${baseRef}' and was downgraded to '${headMatch.severity}' in HEAD.`,
-      });
-    } else if (baseInv.pattern !== headMatch.pattern) {
-      tamperFindings.push({
-        id: `policy-tamper:invariant-modified:${baseInv.id}`,
-        severity: "blocker",
-        category: "anticheat",
-        file: INVARIANTS_REL,
-        title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" pattern modified`,
-        detail: `Permanent invariant '${baseInv.id}' regex pattern was modified relative to '${baseRef}'.`,
-      });
+    } else {
+      if (baseInv.severity === "blocker" && headMatch.severity !== "blocker") {
+        tamperFindings.push({
+          id: `policy-tamper:invariant-downgraded:${baseInv.id}`,
+          severity: "blocker",
+          category: "anticheat",
+          file: INVARIANTS_REL,
+          title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" downgraded from blocker`,
+          detail: `Permanent invariant '${baseInv.id}' is a blocker on '${baseRef}' and was downgraded to '${headMatch.severity}' in HEAD.`,
+        });
+      }
+      if (baseInv.pattern !== headMatch.pattern) {
+        tamperFindings.push({
+          id: `policy-tamper:invariant-modified:${baseInv.id}`,
+          severity: "blocker",
+          category: "anticheat",
+          file: INVARIANTS_REL,
+          title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" pattern modified`,
+          detail: `Permanent invariant '${baseInv.id}' regex pattern was modified relative to '${baseRef}'.`,
+        });
+      }
+      if (baseInv.kind !== headMatch.kind) {
+        tamperFindings.push({
+          id: `policy-tamper:invariant-kind-modified:${baseInv.id}`,
+          severity: "blocker",
+          category: "anticheat",
+          file: INVARIANTS_REL,
+          title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" kind modified`,
+          detail: `Permanent invariant '${baseInv.id}' kind changed from '${baseInv.kind}' to '${headMatch.kind}' relative to '${baseRef}'.`,
+        });
+      }
+      if ((baseInv.fileGlob ?? "") !== (headMatch.fileGlob ?? "")) {
+        tamperFindings.push({
+          id: `policy-tamper:invariant-glob-modified:${baseInv.id}`,
+          severity: "blocker",
+          category: "anticheat",
+          file: INVARIANTS_REL,
+          title: `Tamper-Proof Policy: Pinned invariant "${baseInv.title}" fileGlob modified`,
+          detail: `Permanent invariant '${baseInv.id}' fileGlob changed from '${baseInv.fileGlob ?? "*"}' to '${headMatch.fileGlob ?? "*"}' relative to '${baseRef}'.`,
+        });
+      }
     }
   }
 

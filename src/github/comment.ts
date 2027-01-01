@@ -24,6 +24,10 @@ interface GitHubIssueComment {
   html_url?: string;
 }
 
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const MAX_COMMENT_BYTES = 60_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+
 /**
  * Posts or updates a single sticky ProofGate PR comment on GitHub
  * (never spams duplicate comments on subsequent commits to the same PR).
@@ -31,6 +35,12 @@ interface GitHubIssueComment {
 export async function upsertGitHubPrComment(
   opts: PostPrCommentOptions
 ): Promise<PostPrCommentResult> {
+  if (!GITHUB_REPO_RE.test(opts.repository) || opts.repository.includes("..")) {
+    throw new Error(`Invalid GitHub repository "${opts.repository}" (expected "owner/repo")`);
+  }
+  if (!Number.isInteger(opts.prNumber) || opts.prNumber <= 0) {
+    throw new Error(`Invalid GitHub PR number: ${opts.prNumber}`);
+  }
   const apiBase = (opts.apiBaseUrl || "https://api.github.com").replace(/\/+$/, "");
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -43,11 +53,27 @@ export async function upsertGitHubPrComment(
   const footer = opts.artifactUrl
     ? `\n\n📦 **[Download Visual Proof Packet & Traces](${opts.artifactUrl})**`
     : "";
-  const fullBody = `${STICKY_MARKER}\n${opts.markdownBody}${footer}`;
+  let fullBody = `${STICKY_MARKER}\n${opts.markdownBody}${footer}`;
+  if (Buffer.byteLength(fullBody, "utf8") > MAX_COMMENT_BYTES) {
+    const notice = "\n\n_(Report truncated to fit GitHub comment size limit. Download the Proof Packet artifact for full details.)_";
+    const reservedBytes = Buffer.byteLength(`${STICKY_MARKER}\n${notice}${footer}`, "utf8");
+    const allowedBytes = Math.max(0, MAX_COMMENT_BYTES - reservedBytes);
+    let truncated = opts.markdownBody;
+    while (Buffer.byteLength(truncated, "utf8") > allowedBytes && truncated.length > 0) {
+      const nextLen = Math.min(truncated.length - 1, Math.floor(truncated.length * 0.9));
+      truncated = truncated.slice(0, nextLen);
+    }
+    fullBody = `${STICKY_MARKER}\n${truncated}${notice}${footer}`;
+  }
 
   // 1. Find existing sticky comment on the PR
   const listUrl = `${apiBase}/repos/${opts.repository}/issues/${opts.prNumber}/comments?per_page=100`;
-  const listRes = await fetch(listUrl, { method: "GET", headers });
+  const listRes = await fetch(listUrl, {
+    method: "GET",
+    headers,
+    redirect: "manual",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   if (!listRes.ok) {
     throw new Error(`GitHub list comments failed (${listRes.status}): ${(await listRes.text()).slice(0, 200)}`);
   }
@@ -60,6 +86,8 @@ export async function upsertGitHubPrComment(
       method: "PATCH",
       headers,
       body: JSON.stringify({ body: fullBody }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!patchRes.ok) {
       throw new Error(`GitHub update comment failed (${patchRes.status}): ${(await patchRes.text()).slice(0, 200)}`);
@@ -78,6 +106,8 @@ export async function upsertGitHubPrComment(
     method: "POST",
     headers,
     body: JSON.stringify({ body: fullBody }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!createRes.ok) {
     throw new Error(`GitHub create comment failed (${createRes.status}): ${(await createRes.text()).slice(0, 200)}`);

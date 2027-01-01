@@ -29,6 +29,19 @@ export interface CloudUploadResult {
   route_images: CloudRouteImage[];
 }
 
+function validateCloudHttpUrl(cloudUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(cloudUrl);
+  } catch {
+    throw new Error(`Invalid ProofGate Cloud URL: "${cloudUrl}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported ProofGate Cloud URL protocol "${parsed.protocol}" (only http/https allowed)`);
+  }
+  return cloudUrl.replace(/\/+$/, "");
+}
+
 /**
  * Pulls team-shared Permanent Bug Memory invariants from ProofGate Cloud
  * (`GET /api/v1/ingest/invariants` via Bearer pg_tok_) so Cloud pins are enforced locally.
@@ -38,11 +51,12 @@ export async function fetchCloudInvariants(opts: {
   token: string;
 }): Promise<PinnedInvariant[]> {
   if (!opts.token) return [];
-  const base = opts.cloudUrl.replace(/\/+$/, "");
   try {
+    const base = validateCloudHttpUrl(opts.cloudUrl);
     const res = await fetch(`${base}/api/v1/ingest/invariants`, {
       method: "GET",
       headers: { Authorization: `Bearer ${opts.token}` },
+      redirect: "manual",
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return [];
@@ -90,16 +104,16 @@ export async function uploadProofPacketToCloud(
   packet: ProofPacket,
   opts: CloudUploadOptions
 ): Promise<CloudUploadResult> {
-  const base = opts.cloudUrl.replace(/\/+$/, "");
+  const base = validateCloudHttpUrl(opts.cloudUrl);
   const payload = {
     branch: packet.diff.branchName,
     base_ref: packet.diff.baseRef,
     head_commit: packet.diff.headCommit,
     pr_number: opts.prNumber ?? 0,
     pr_title: opts.prTitle ?? "",
-    target_url: packet.baseUrl,
+    target_url: redactSecrets(packet.baseUrl),
     verdict: packet.verdict,
-    summary: packet.summary,
+    summary: redactSecrets(packet.summary),
     duration_ms: packet.durationMs,
     files_changed: packet.diff.files.length,
     lines_added: packet.diff.totalAdded,
@@ -110,13 +124,13 @@ export async function uploadProofPacketToCloud(
       passed: m.passed,
       duration_ms: m.durationMs,
       failed_step: m.failedStep?.target ?? "",
-      error: m.failedStep?.error ?? "",
+      error: redactSecrets(m.failedStep?.error ?? ""),
       steps_total: m.steps.length,
       steps_passed: m.steps.filter((s) => s.passed).length,
     })),
     mutations: packet.mutations
       ? {
-          test_command: packet.mutations.testCommand,
+          test_command: redactSecrets(packet.mutations.testCommand),
           mutants_generated: packet.mutations.mutantsGenerated,
           mutants_killed: packet.mutations.mutantsKilled,
           mutants_survived: packet.mutations.mutantsSurvived,
@@ -132,7 +146,7 @@ export async function uploadProofPacketToCloud(
       head_applied: m.headApplied,
       backward_compat_passed: m.backwardCompatPassed,
       passed: m.passed,
-      error: m.error ?? "",
+      error: redactSecrets(m.error ?? ""),
       duration_ms: m.durationMs,
     })),
     routes: packet.routes.map((r) => ({
@@ -143,8 +157,12 @@ export async function uploadProofPacketToCloud(
       mobile_passed: r.mobile.passed,
       desktop_overflow_px: r.desktop.horizontalOverflowPx,
       mobile_overflow_px: r.mobile.horizontalOverflowPx,
-      console_errors: [...r.desktop.consoleErrors, ...r.mobile.consoleErrors],
-      network_issues: [...r.desktop.networkIssues, ...r.mobile.networkIssues],
+      console_errors: [...r.desktop.consoleErrors, ...r.mobile.consoleErrors].map((e) => redactSecrets(e)),
+      network_issues: [...r.desktop.networkIssues, ...r.mobile.networkIssues].map((n) => ({
+        ...n,
+        url: redactSecrets(n.url),
+        bodyPreview: n.bodyPreview ? redactSecrets(n.bodyPreview) : undefined,
+      })),
       network_storms: [...r.desktop.networkStorms, ...r.mobile.networkStorms].map((s) => ({
         method: s.method,
         pathname: s.pathname,
@@ -163,8 +181,8 @@ export async function uploadProofPacketToCloud(
         framework: "auto",
         status: p.status,
         passed: p.passed,
-        note: p.note,
-        curl_repro: p.curlRepro ?? "",
+        note: redactSecrets(p.note),
+        curl_repro: redactSecrets(p.curlRepro ?? ""),
       })),
       ...packet.fuzzProbes.map((f) => ({
         kind: "fuzz",
@@ -174,8 +192,8 @@ export async function uploadProofPacketToCloud(
         status: f.status,
         passed: f.passed,
         leaked_stack_trace: f.leakedStackTrace,
-        note: f.note,
-        curl_repro: f.curlRepro ?? "",
+        note: redactSecrets(f.note),
+        curl_repro: redactSecrets(f.curlRepro ?? ""),
       })),
       ...packet.idorProbes.map((p) => ({
         kind: "idor",
@@ -184,8 +202,8 @@ export async function uploadProofPacketToCloud(
         status: p.ownerStatus,
         second_status: p.secondUserStatus,
         passed: p.passed,
-        note: p.note,
-        curl_repro: p.curlRepro ?? "",
+        note: redactSecrets(p.note),
+        curl_repro: redactSecrets(p.curlRepro ?? ""),
       })),
     ],
     findings: packet.diff.findings.map((f) => ({
@@ -193,7 +211,7 @@ export async function uploadProofPacketToCloud(
       category: f.category,
       file: f.file,
       line: f.line ?? 0,
-      title: f.title,
+      title: redactSecrets(f.title),
       detail: redactSecrets(f.detail),
       snippet: redactSecrets(f.snippet ?? ""),
     })),
@@ -206,6 +224,8 @@ export async function uploadProofPacketToCloud(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    redirect: "manual",
+    signal: AbortSignal.timeout(30_000),
   });
 
   if (!res.ok) {
@@ -237,24 +257,26 @@ export async function uploadCanaryToCloud(
   canary: SmokeCanaryResult,
   opts: { cloudUrl: string; token: string }
 ): Promise<{ canary_id: string; verdict: string }> {
-  const base = opts.cloudUrl.replace(/\/+$/, "");
+  const base = validateCloudHttpUrl(opts.cloudUrl);
   const res = await fetch(`${base}/api/v1/ingest/canary`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${opts.token}`,
       "Content-Type": "application/json",
     },
+    redirect: "manual",
+    signal: AbortSignal.timeout(30_000),
     body: JSON.stringify({
-      target_url: canary.targetUrl,
-      site_url: canary.siteUrl ?? "",
+      target_url: redactSecrets(canary.targetUrl),
+      site_url: redactSecrets(canary.siteUrl ?? ""),
       verdict: canary.verdict,
-      summary: canary.summary,
+      summary: redactSecrets(canary.summary),
       duration_ms: canary.durationMs,
       tls_check: canary.tlsCheck
         ? {
             https_enforced: canary.tlsCheck.httpsEnforced,
             hsts_present: canary.tlsCheck.hstsPresent,
-            note: canary.tlsCheck.note,
+            note: redactSecrets(canary.tlsCheck.note),
           }
         : undefined,
       health_checks: canary.healthChecks.map((h) => ({
@@ -262,15 +284,15 @@ export async function uploadCanaryToCloud(
         status: h.status,
         latency_ms: h.latencyMs,
         passed: h.passed,
-        note: h.note,
+        note: redactSecrets(h.note),
       })),
       routes: canary.routes.map((r) => ({
-        url: r.url,
+        url: redactSecrets(r.url),
         status: r.status,
         latency_ms: r.latencyMs,
-        console_errors: r.consoleErrors,
-        page_errors: r.pageErrors,
-        failed_assets: r.failedAssets,
+        console_errors: r.consoleErrors.map((e) => redactSecrets(e)),
+        page_errors: r.pageErrors.map((e) => redactSecrets(e)),
+        failed_assets: r.failedAssets.map((a) => ({ ...a, url: redactSecrets(a.url) })),
         horizontal_overflow_px: r.horizontalOverflowPx,
         passed: r.passed,
       })),
